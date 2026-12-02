@@ -733,8 +733,11 @@ type honeySaleItemRow struct {
 	UnitPrice      money      `json:"unitPrice"`
 	CostBasisCents *int64     `json:"costBasisCents"`
 	Label          string     `json:"label"`
-	// Provenance of a jar line: the run that filled it and the lot that run
-	// drew from. Both nil on non-jar lines and on sales recorded before 00038.
+	// Provenance of a jar line: the run that filled it (when the sale named
+	// one) and the harvest lot the jars came off — the run's lot, else the
+	// lot the line itself names (sale_items.harvest_lot_id, which is how the
+	// record-sale dialog pins every jar line). Nil on non-jar lines and on
+	// sales recorded with neither.
 	BottlingRunID *uuid.UUID `json:"bottlingRunId"`
 	LotID         *uuid.UUID `json:"lotId"`
 	LotCode       *string    `json:"lotCode"`
@@ -812,7 +815,9 @@ func (s *Server) honeyListSales(ctx context.Context) ([]honeySaleRow, error) {
 		         et.name,
 		         NULLIF(CONCAT_WS(' · ', pc.name, pc.size_label), ''),
 		         si.kind),
-		       si.bottling_run_id, run.lot_id, runlot.lot_code
+		       si.bottling_run_id,
+		       COALESCE(run.lot_id, si.harvest_lot_id),
+		       COALESCE(runlot.lot_code, linelot.lot_code)
 		FROM sale_items si
 		LEFT JOIN jar_sizes js ON js.id = si.jar_size_id
 		LEFT JOIN hives h ON h.id = si.hive_id
@@ -820,7 +825,8 @@ func (s *Server) honeyListSales(ctx context.Context) ([]honeySaleRow, error) {
 		LEFT JOIN equipment_types et ON et.item_id = si.item_id
 		LEFT JOIN product_catalog pc ON pc.id = si.product_id
 		LEFT JOIN bottling_runs run ON run.id = si.bottling_run_id
-		LEFT JOIN harvest_lots runlot ON runlot.id = run.lot_id`)
+		LEFT JOIN harvest_lots runlot ON runlot.id = run.lot_id
+		LEFT JOIN harvest_lots linelot ON linelot.id = si.harvest_lot_id`)
 	if err != nil {
 		return nil, err
 	}

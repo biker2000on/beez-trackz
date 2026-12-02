@@ -120,6 +120,62 @@ func TestSaleJarLinesDrawEachFromItsOwnLot(t *testing.T) {
 	}
 }
 
+// TestSaleListingNamesTheLotEachJarLinePinned is the 2026-12-02 regression:
+// the record-sale dialog pins jar lines by harvestLotId and never sends a
+// bottling run, but the listing only resolved a line's lot through its run,
+// so every sale showed no lot even though the draw was right.
+func TestSaleListingNamesTheLotEachJarLinePinned(t *testing.T) {
+	server := honeyTestServer(t)
+	w := seedTwoLotWorld(t, server, 10, 10)
+
+	response, body := call(t, server.honeyRecordSale, adminRequest(
+		http.MethodPost, "/api/v1/sales", map[string]any{
+			"date": time.Now().Format("2006-01-02"),
+			"lines": []map[string]any{
+				{"jarSizeId": w.jarSizeID.String(), "harvestLotId": w.lotOld.String(), "quantity": 3, "unitPrice": 12},
+				{"jarSizeId": w.jarSizeID.String(), "harvestLotId": w.lotNew.String(), "quantity": 4, "unitPrice": 12},
+			},
+		}))
+	if response.Code != http.StatusCreated {
+		t.Fatalf("two-lot sale = %d %v", response.Code, body)
+	}
+	saleID := uuid.MustParse(body["id"].(string))
+
+	sales, err := server.honeyListSales(context.Background())
+	if err != nil {
+		t.Fatalf("list sales: %v", err)
+	}
+	for _, sale := range sales {
+		if sale.ID != saleID {
+			continue
+		}
+		if len(sale.LineItems) != 2 {
+			t.Fatalf("sale has %d lines, want 2", len(sale.LineItems))
+		}
+		want := map[int]struct {
+			lot  uuid.UUID
+			code string
+		}{3: {w.lotOld, w.codeOld}, 4: {w.lotNew, w.codeNew}}
+		for _, item := range sale.LineItems {
+			expect, ok := want[item.Quantity]
+			if !ok {
+				t.Fatalf("unexpected line quantity %d", item.Quantity)
+			}
+			if item.BottlingRunID != nil {
+				t.Errorf("line of %d has bottlingRunId %v, want nil", item.Quantity, item.BottlingRunID)
+			}
+			if item.LotID == nil || *item.LotID != expect.lot {
+				t.Errorf("line of %d lotId = %v, want %s", item.Quantity, item.LotID, expect.lot)
+			}
+			if item.LotCode == nil || *item.LotCode != expect.code {
+				t.Errorf("line of %d lotCode = %v, want %q", item.Quantity, item.LotCode, expect.code)
+			}
+		}
+		return
+	}
+	t.Fatal("the sale is missing from the sale listing")
+}
+
 func TestSaleJarLineWithNoLotIsRefused(t *testing.T) {
 	server := honeyTestServer(t)
 	w := seedTwoLotWorld(t, server, 5, 5)
