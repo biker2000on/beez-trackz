@@ -13,8 +13,8 @@ import (
 )
 
 // The sales register: the Orders & register list on /sales. It is every sale
-// plus every zero-revenue jar outflow — jars given away and jars kept for
-// the beekeeper's own use — in one date-ordered list, so a give-away stays
+// plus every zero-revenue outflow — jars and hive products given away or kept
+// for the beekeeper's own use — in one date-ordered list, so a give-away stays
 // visible after it is recorded instead of vanishing into the inventory
 // ledger.
 //
@@ -40,14 +40,18 @@ const (
 // salesRegisterKinds are the values ?kind= accepts.
 var salesRegisterKinds = map[string]bool{"all": true, "sales": true, "giveaways": true}
 
+// registerGiveAwayLine is a jar size or a catalog product; exactly one id is
+// set.
 type registerGiveAwayLine struct {
-	JarSizeID    uuid.UUID  `json:"jarSizeId"`
+	JarSizeID    *uuid.UUID `json:"jarSizeId"`
+	ProductID    *uuid.UUID `json:"productId"`
 	Label        string     `json:"label"`
 	HarvestLotID *uuid.UUID `json:"harvestLotId"`
 	LotCode      *string    `json:"lotCode"`
 	Varietal     *string    `json:"varietal"`
 	Quantity     int        `json:"quantity"`
-	// UnitRetailPrice is the size's default price; nil when the size has none.
+	// UnitRetailPrice is the default price of the size or product; nil when
+	// it has none.
 	UnitRetailPrice *money `json:"unitRetailPrice"`
 	// RetailValue is quantity × UnitRetailPrice — value given, not revenue.
 	RetailValue *money `json:"retailValue"`
@@ -99,7 +103,7 @@ type salesRegister struct {
 	Totals registerTotals `json:"totals"`
 }
 
-// listRegisterGiveAways reads every jar give-away (gift or own use), newest
+// listRegisterGiveAways reads every jar or product give-away (gift or own use), newest
 // first, with its lines and whether it has been reversed. Reversing entries
 // themselves are not rows: the original carries reversed=true.
 func (s *Server) listRegisterGiveAways(ctx context.Context) ([]registerGiveAway, []time.Time, error) {
@@ -119,7 +123,7 @@ func (s *Server) listRegisterGiveAways(ctx context.Context) ([]registerGiveAway,
 		  AND EXISTS (
 			SELECT 1 FROM inventory_movements m
 			JOIN inventory_items i ON i.id = m.item_id
-			WHERE m.operation_id = o.id AND i.kind = 'jar')
+			WHERE m.operation_id = o.id AND i.kind IN ('jar', 'catalog_product'))
 		ORDER BY o.occurred_at DESC, o.created_at DESC, o.id DESC`, production.ReasonGiveAway)
 	if err != nil {
 		return nil, nil, err
@@ -159,19 +163,23 @@ func (s *Server) listRegisterGiveAways(ctx context.Context) ([]registerGiveAway,
 	}
 
 	// One line per (size, harvest lot): an allocation that touched two
-	// inventory lots of the same harvest lot still reads as one line.
+	// inventory lots of the same harvest lot still reads as one line. A
+	// product's lots are its batches, which it does not name, so it is one
+	// line. Jars come first, in their configured order.
 	lineRows, err := s.pool.Query(ctx, `
-		SELECT m.operation_id, js.id, js.label, hl.id, hl.lot_code, hv.name,
-		       js.default_price_cents, SUM(-m.quantity)::int, MIN(js.sort_order)
+		SELECT m.operation_id, js.id, pc.id,
+		       COALESCE(js.label, CONCAT_WS(' · ', pc.name, NULLIF(pc.size_label, ''))) AS label,
+		       hl.id, hl.lot_code, hv.name,
+		       COALESCE(js.default_price_cents, pc.default_price_cents), SUM(-m.quantity)::int
 		FROM inventory_movements m
-		JOIN inventory_items i ON i.id = m.item_id AND i.kind = 'jar'
-		JOIN jar_sizes js ON js.item_id = i.id
+		LEFT JOIN jar_sizes js ON js.item_id = m.item_id
+		LEFT JOIN product_catalog pc ON pc.item_id = m.item_id
 		LEFT JOIN inventory_lots il ON il.id = m.lot_id
 		LEFT JOIN harvest_lots hl ON il.source_type = 'harvest_lot' AND hl.id = il.source_id
 		LEFT JOIN honey_varietals hv ON hv.id = hl.varietal_id
-		WHERE m.operation_id = ANY($1::uuid[])
-		GROUP BY m.operation_id, js.id, js.label, hl.id, hl.lot_code, hv.name, js.default_price_cents
-		ORDER BY m.operation_id, MIN(js.sort_order), js.label, hl.lot_code`, ids)
+		WHERE m.operation_id = ANY($1::uuid[]) AND (js.id IS NOT NULL OR pc.id IS NOT NULL)
+		GROUP BY m.operation_id, js.id, pc.id, hl.id, hl.lot_code, hv.name
+		ORDER BY m.operation_id, js.sort_order NULLS LAST, label, hl.lot_code`, ids)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -181,11 +189,10 @@ func (s *Server) listRegisterGiveAways(ctx context.Context) ([]registerGiveAway,
 			operationID uuid.UUID
 			line        registerGiveAwayLine
 			priceCents  *int64
-			sortOrder   *int
 		)
-		if err := lineRows.Scan(&operationID, &line.JarSizeID, &line.Label,
+		if err := lineRows.Scan(&operationID, &line.JarSizeID, &line.ProductID, &line.Label,
 			&line.HarvestLotID, &line.LotCode, &line.Varietal, &priceCents,
-			&line.Quantity, &sortOrder); err != nil {
+			&line.Quantity); err != nil {
 			return nil, nil, err
 		}
 		i, ok := index[operationID]

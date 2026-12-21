@@ -88,10 +88,13 @@ type productInventoryRow struct {
 	IsActive     bool      `json:"isActive"`
 	Made         int       `json:"made"`
 	Sold         int       `json:"sold"`
-	// Adjusted is the net of count adjustments, opening balances, and shrink:
+	// Adjusted is the net of count adjustments, opening balances, and shrink
+	// other than give-aways:
 	// shrink is negative, found/imported stock positive. Reported on its own so
 	// a SKU whose count moved outside a batch or a sale can say why.
-	Adjusted  int       `json:"adjusted"`
+	Adjusted int `json:"adjusted"`
+	// GivenAway is what left at $0, as a gift or for the beekeeper's own use.
+	GivenAway int       `json:"givenAway"`
 	OnHand    int       `json:"onHand"`
 	InStock   bool      `json:"inStock"`
 	CreatedAt time.Time `json:"createdAt"`
@@ -103,7 +106,7 @@ type productInventoryRow struct {
 //
 //	onHand = inventory_available for the SKU's item, across every location
 //
-// It equals made + adjusted - sold exactly, because a non-cancelled sale line
+// It equals made + adjusted - givenAway - sold exactly, because a non-cancelled sale line
 // is either an applied consumption (already out of the balance) or a
 // reservation the view subtracts, never both (review OV1). "Made" stays a
 // domain sum over live product_batches - a voided batch produced nothing, so
@@ -115,7 +118,10 @@ func productInventoryQuery(ctx context.Context, q inspectionQuerier) ([]productI
 		WITH `+ledgerClassifiedCTE+`,
 		adjusted AS (
 			SELECT item_id, COALESCE(SUM(quantity) FILTER (
-			           WHERE kind IN ('count_adjust','opening_balance','shrink')), 0)::int AS adjusted
+			           WHERE kind IN ('count_adjust','opening_balance')
+			              OR (kind = 'shrink' AND reason <> $1)), 0)::int AS adjusted,
+			       COALESCE(-SUM(quantity) FILTER (
+			           WHERE kind = 'shrink' AND reason = $1), 0)::int AS given_away
 			FROM classified GROUP BY item_id
 		),
 		available AS (
@@ -125,6 +131,7 @@ func productInventoryQuery(ctx context.Context, q inspectionQuerier) ([]productI
 		SELECT p.id, p.name, p.kind, p.unit, p.default_price_cents, p.size_label, p.net_grams,
 		       p.is_active, p.created_at, p.updated_at,
 		       COALESCE(b.made, 0), COALESCE(s.sold, 0), COALESCE(a.adjusted, 0),
+		       COALESCE(a.given_away, 0),
 		       COALESCE(av.available, 0)
 		FROM product_catalog p
 		LEFT JOIN (
@@ -142,7 +149,7 @@ func productInventoryQuery(ctx context.Context, q inspectionQuerier) ([]productI
 		) s ON s.product_id = p.id
 		LEFT JOIN adjusted a ON a.item_id = p.item_id
 		LEFT JOIN available av ON av.item_id = p.item_id
-		ORDER BY p.kind, p.name, p.size_label NULLS FIRST`)
+		ORDER BY p.kind, p.name, p.size_label NULLS FIRST`, production.ReasonGiveAway)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +159,7 @@ func productInventoryQuery(ctx context.Context, q inspectionQuerier) ([]productI
 		var row productInventoryRow
 		if err := rows.Scan(&row.ID, &row.Name, &row.Kind, &row.Unit, &row.DefaultPrice,
 			&row.SizeLabel, &row.NetGrams, &row.IsActive, &row.CreatedAt, &row.UpdatedAt,
-			&row.Made, &row.Sold, &row.Adjusted, &row.OnHand); err != nil {
+			&row.Made, &row.Sold, &row.Adjusted, &row.GivenAway, &row.OnHand); err != nil {
 			return nil, err
 		}
 		row.InStock = row.OnHand > 0
@@ -396,16 +403,24 @@ func (s *Server) productCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id})
 }
 
+// productNetGramsKinds are the kinds that carry a net weight: propolis and
+// tincture in propolis, creamed and hot honey in honey per jar (what a jar
+// size keeps as honey_oz). Only propolis draws stock by it.
+var productNetGramsKinds = map[string]bool{
+	saleKindPropolis: true, saleKindTincture: true,
+	saleKindCreamedHoney: true, saleKindHotHoney: true,
+}
+
 // productValidateNetGrams enforces the net weight rule: propolis SKUs must
 // carry a positive net_grams (sales decrement the harvest ledger by it);
-// tincture may; other kinds must not.
+// tincture, creamed honey and hot honey may; mead must not.
 func productValidateNetGrams(kind string, netGrams *float64) string {
 	if netGrams != nil {
 		if math.IsNaN(*netGrams) || math.IsInf(*netGrams, 0) || *netGrams <= 0 {
 			return "netGrams must be greater than zero"
 		}
-		if kind != saleKindPropolis && kind != saleKindTincture {
-			return "netGrams only applies to propolis and tincture products"
+		if !productNetGramsKinds[kind] {
+			return "netGrams does not apply to " + strings.ReplaceAll(kind, "_", " ") + " products"
 		}
 		return ""
 	}
@@ -768,40 +783,68 @@ type productBatchRow struct {
 	VoidReason        *string     `json:"voidReason"`
 	// What the batch cost to make. IngredientCost is the linked
 	// product_batch_expenses (the jalapeños for a hot-honey run); HoneyCost is
-	// the consumed pounds valued at the season's cost per harvested pound.
+	// the consumed pounds valued at their harvest year's cost per pound, and
+	// HoneyCostYear is that year (nil when no honey was priced).
 	// CostPerUnit divides the total by quantity_out.
 	IngredientCost money `json:"ingredientCost"`
 	HoneyCost      money `json:"honeyCost"`
+	HoneyCostYear  *int  `json:"honeyCostYear"`
 	TotalCost      money `json:"totalCost"`
 	CostPerUnit    money `json:"costPerUnit"`
+	// honeyYear is the lot's extraction year, or the year the batch started.
+	honeyYear int
 }
 
-// productHoneyCostPerLb values a pound of bulk honey for batch COGS.
+// productHoneyRates values a pound of bulk honey for batch COGS, per harvest
+// year.
 //
-// It is the same ratio /analytics/profitability reports — operating expenses
-// over pounds harvested — minus the expenses already attached to a product
-// batch, because those are that batch's direct ingredient cost and charging
-// them again through the honey rate would double-count them.
+// Each is the ratio /analytics/profitability reports for that year — operating
+// expenses over pounds harvested — minus the expenses already attached to a
+// product batch, because those are that batch's direct ingredient cost and
+// charging them again through the honey rate would double-count them.
 //
-// Zero pounds harvested means zero: an unpriced pound is better than a
-// division by zero pretending to be a cost.
-func productHoneyCostPerLb(ctx context.Context, q inspectionQuerier) (float64, error) {
-	var expenses money
-	var harvested float64
-	if err := q.QueryRow(ctx, `
-		SELECT
-			COALESCE((SELECT SUM(e.amount_cents) FROM expenses e
-				WHERE e.deleted_at IS NULL
-				  AND NOT EXISTS (SELECT 1 FROM product_batch_expenses pbe
-				                  WHERE pbe.expense_id = e.id)), 0),
-			COALESCE((SELECT SUM(calculated_honey_weight) FROM honey_harvests
-				WHERE deleted_at IS NULL), 0)`).Scan(&expenses, &harvested); err != nil {
-		return 0, err
+// Years with no harvest have no rate, so spending from before the first
+// recorded harvest is never loaded onto later honey.
+func productHoneyRates(ctx context.Context, q inspectionQuerier) (map[int]float64, error) {
+	rows, err := q.Query(ctx, `
+		SELECT h.year, h.lbs, COALESCE((
+			SELECT SUM(e.amount_cents) FROM expenses e
+			WHERE EXTRACT(YEAR FROM e.expense_date)::integer = h.year AND e.deleted_at IS NULL
+			  AND NOT EXISTS (SELECT 1 FROM product_batch_expenses pbe
+			                  WHERE pbe.expense_id = e.id)), 0)
+		FROM (
+			SELECT EXTRACT(YEAR FROM date)::integer AS year, SUM(calculated_honey_weight) AS lbs
+			FROM honey_harvests WHERE deleted_at IS NULL GROUP BY 1
+		) h`)
+	if err != nil {
+		return nil, err
 	}
-	if harvested <= honeyPoundTolerance {
-		return 0, nil
+	defer rows.Close()
+	rates := map[int]float64{}
+	for rows.Next() {
+		var year int
+		var harvested float64
+		var expenses money
+		if err := rows.Scan(&year, &harvested, &expenses); err != nil {
+			return nil, err
+		}
+		if harvested > honeyPoundTolerance {
+			rates[year] = expenses.Dollars() / harvested
+		}
 	}
-	return expenses.Dollars() / harvested, nil
+	return rates, rows.Err()
+}
+
+// productHoneyRateFor picks the rate for honey of a year: that year's, or the
+// latest harvest year before it (a January batch is made of last year's
+// honey). No such year means zero: an unpriced pound is better than a guess.
+func productHoneyRateFor(rates map[int]float64, year int) (harvestYear int, rate float64) {
+	for candidate, value := range rates {
+		if candidate <= year && candidate > harvestYear {
+			harvestYear, rate = candidate, value
+		}
+	}
+	return harvestYear, rate
 }
 
 func (s *Server) productBatchList(w http.ResponseWriter, r *http.Request) {
@@ -811,7 +854,8 @@ func (s *Server) productBatchList(w http.ResponseWriter, r *http.Request) {
 		       b.started_at, b.finished_at, b.honey_lbs, b.water_liters, b.yeast, b.vessel,
 		       b.propolis_harvest_id, b.propolis_amount, b.propolis_unit,
 		       b.quantity_out, b.notes, b.created_at, b.voided_at, b.void_reason,
-		       b.seed_lbs, b.seed_source, b.hold_temp_c, b.hold_days
+		       b.seed_lbs, b.seed_source, b.hold_temp_c, b.hold_days,
+		       EXTRACT(YEAR FROM COALESCE(lot.extraction_date::timestamp, b.started_at::timestamp))::integer
 		FROM product_batches b
 		JOIN product_catalog p ON p.id = b.product_id
 		LEFT JOIN harvest_lots lot ON lot.id = b.harvest_lot_id
@@ -832,7 +876,7 @@ func (s *Server) productBatchList(w http.ResponseWriter, r *http.Request) {
 			&row.PropolisHarvestID, &row.PropolisAmount, &row.PropolisUnit,
 			&row.QuantityOut, &row.Notes, &row.CreatedAt,
 			&row.VoidedAt, &row.VoidReason,
-			&row.SeedLbs, &row.SeedSource, &row.HoldTempC, &row.HoldDays); err != nil {
+			&row.SeedLbs, &row.SeedSource, &row.HoldTempC, &row.HoldDays, &row.honeyYear); err != nil {
 			writeError(w, http.StatusInternalServerError, "database error")
 			return
 		}
@@ -879,13 +923,17 @@ func (s *Server) productBatchList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	costPerLb, err := productHoneyCostPerLb(ctx, s.pool)
+	rates, err := productHoneyRates(ctx, s.pool)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "database error")
 		return
 	}
 	for i := range out {
-		productBatchApplyCost(&out[i], costPerLb)
+		year, rate := productHoneyRateFor(rates, out[i].honeyYear)
+		productBatchApplyCost(&out[i], rate)
+		if out[i].HoneyCost > 0 {
+			out[i].HoneyCostYear = &year
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }

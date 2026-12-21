@@ -18,7 +18,6 @@
 
 import * as React from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { ChevronRight, TriangleAlert } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 
@@ -27,14 +26,12 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ShortcutForm } from "@/components/ui/shortcut-form";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
@@ -49,17 +46,7 @@ import {
   useWholesalePriceLists,
   type Customer,
 } from "@/features/commerce/api";
-import {
-  LotLinesEditor,
-  shelfSkus,
-  useLotLines,
-  type ShelfSku,
-} from "@/features/commerce/lot-lines";
-import {
-  useStockInventory,
-  useStockLocations,
-} from "@/features/commerce/stock-locations-api";
-import { cn } from "@/lib/utils";
+import { useStockLocations } from "@/features/commerce/stock-locations-api";
 
 import { Checkbox } from "@/components/ui/checkbox";
 import { useEquipmentStock } from "@/features/equipment/hooks";
@@ -68,12 +55,21 @@ import { formatMoney, parseNum, todayISO } from "./format";
 import {
   useHiveOptions,
   useHiveSaleOffer,
-  useProductCatalog,
   useRecordSale,
   useSaleLocations,
   type HiveSaleOffer,
   type SaleLineBody,
 } from "./hooks";
+import {
+  Disclosure,
+  FieldError,
+  SegmentedChoice,
+  ServerError,
+  ShelfFormFooter,
+  ShelfItemsSection,
+  unitsText,
+  useShelfItems,
+} from "./shelf-form";
 import type { CatalogProduct, HoneyInventoryRow, SaleLineKind } from "./types";
 
 interface ColonyDraft {
@@ -93,6 +89,10 @@ const CHANNELS = [
   "online",
   "gift",
   "consignment",
+] as const;
+const DELIVERIES = [
+  { value: "now", label: "Sell now" },
+  { value: "later", label: "Reserve for later" },
 ] as const;
 const PAYMENTS = ["cash", "card", "check", "venmo", "paypal", "invoice", "other"] as const;
 
@@ -136,37 +136,6 @@ function humanize(value: string): string {
   return value.replaceAll("_", " ");
 }
 
-/** A heading button that opens and closes the section below it. */
-function Disclosure({
-  open,
-  onToggle,
-  title,
-  summary,
-  children,
-}: {
-  open: boolean;
-  onToggle: () => void;
-  title: string;
-  summary?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="grid gap-3">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={onToggle}
-        className="flex min-h-8 items-center gap-1.5 text-left text-sm font-medium text-muted-foreground hover:text-foreground"
-      >
-        <ChevronRight className={cn("size-4 shrink-0 transition-transform", open && "rotate-90")} />
-        <span className="shrink-0">{title}</span>
-        {summary && !open ? <span className="truncate font-normal">· {summary}</span> : null}
-      </button>
-      {open && <div className="grid gap-3 sm:pl-5">{children}</div>}
-    </div>
-  );
-}
-
 export function RecordSaleDialog({
   open,
   onOpenChange,
@@ -186,7 +155,6 @@ export function RecordSaleDialog({
   const priceLists = useWholesalePriceLists();
   const hives = useHiveOptions();
   const stock = useEquipmentStock();
-  const catalog = useProductCatalog();
   const form = useForm<SaleValues>({
     resolver: zodResolver(saleSchema),
     defaultValues: saleDefaults(customer?.id),
@@ -212,40 +180,29 @@ export function RecordSaleDialog({
   // The inventory matrix is the one derivation of where every jar stands and
   // which lot it belongs to. Home is the residual of everything consigned
   // out, so a merged count would let a sale take jars that are at a shop.
-  const stockInventory = useStockInventory(open);
   const stockLocationId = form.watch("stockLocationId");
-  const homeId = stockInventory.data?.locations.find((row) => row.isHome)?.id;
-  const sellingFrom = stockLocationId === "home" ? homeId : stockLocationId;
-  const sellingFromName =
-    stockLocationId === "home"
-      ? "at home"
-      : `at ${stockLocations.data?.find((row) => row.id === stockLocationId)?.name ?? "that shelf"}`;
-  const products = React.useMemo(() => catalog.data?.items ?? [], [catalog.data]);
-  const skus = shelfSkus(stockInventory.data?.items, sellingFrom);
-  const ozBySize = new Map(inventory.map((row) => [row.jarSizeId, row.honeyOz ?? 0]));
   const priceListId = form.watch("wholesalePriceListId");
   const priceList = (priceLists.data ?? []).find((list) => list.id === priceListId);
-  const defaultPrice = React.useCallback(
-    (sku: ShelfSku): string => {
-      if (sku.jarSizeId) {
-        const listed = priceList?.items.find((item) => item.jarSizeId === sku.jarSizeId);
-        if (listed) return String(listed.unitPrice);
-        const row = inventory.find((item) => item.jarSizeId === sku.jarSizeId);
-        const price = row?.defaultPrice ?? sku.unitPrice;
-        return price != null ? String(price) : "";
-      }
-      const product = products.find((item) => item.id === sku.productId);
-      const price = product?.defaultPrice ?? sku.unitPrice;
-      return price != null && price > 0 ? String(price) : "";
-    },
-    [priceList, inventory, products],
-  );
-  const lines = useLotLines(skus, { where: sellingFromName, defaultPrice });
+  const shelf = useShelfItems({
+    open,
+    inventory,
+    locationId: stockLocationId === "home" ? undefined : stockLocationId,
+    where:
+      stockLocationId === "home"
+        ? "at home"
+        : `at ${stockLocations.data?.find((row) => row.id === stockLocationId)?.name ?? "that shelf"}`,
+    selling: true,
+    listPrice: (sku) =>
+      sku.jarSizeId
+        ? priceList?.items.find((item) => item.jarSizeId === sku.jarSizeId)?.unitPrice
+        : undefined,
+  });
+  const { lines, products } = shelf;
   const { reset: resetLines, setLines } = lines;
   // Products with stock at the shelf are ordinary lines; the extras picker
   // keeps the rest (made to order, raw propolis by the gram).
   const stockedProductIds = new Set(
-    skus.flatMap((sku) => (sku.productId ? [sku.productId] : [])),
+    shelf.skus.flatMap((sku) => (sku.productId ? [sku.productId] : [])),
   );
   const otherProducts = products.filter((product) => !stockedProductIds.has(product.id));
 
@@ -269,10 +226,6 @@ export function RecordSaleDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, resetLines, customer?.id]);
 
-  const jarUnits = lines.filled.reduce(
-    (sum, row) => sum + (row.sku.jarSizeId ? row.quantity : 0),
-    0,
-  );
   const colonySubtotal = colonies.reduce((sum, colony) => sum + (parseNum(colony.unitPrice) ?? 0), 0);
   const hiveEquipmentSubtotal = colonies.reduce((sum, colony) => {
     const offer = offers[colony.hiveId];
@@ -348,8 +301,7 @@ export function RecordSaleDialog({
             unitPrice: parseNum(line.price) ?? 0,
           }
         : {
-            kind: (products.find((item) => item.id === sku.productId)?.kind ??
-              sku.kind) as SaleLineKind,
+            kind: (shelf.productOf(sku)?.kind ?? sku.kind) as SaleLineKind,
             productId: sku.productId ?? "",
             quantity,
             unitPrice: parseNum(line.price) ?? 0,
@@ -472,7 +424,6 @@ export function RecordSaleDialog({
   const onSubmit = submitSale(false);
   const onSubmitAndReset = submitSale(true);
 
-  const apiError = mutation.error instanceof Error ? mutation.error.message : null;
   const { errors } = form.formState;
   const delivery = form.watch("delivery");
   const channel = form.watch("channel");
@@ -520,12 +471,7 @@ export function RecordSaleDialog({
           onEscape={() => onOpenChange(false)}
           className="grid gap-4"
         >
-          {apiError && (
-            <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
-              <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-              <span>{apiError}</span>
-            </div>
-          )}
+          <ServerError error={mutation.error} />
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <div className="col-span-2 grid gap-1.5 sm:col-span-1">
               <Label htmlFor="sale-date">Date</Label>
@@ -573,39 +519,13 @@ export function RecordSaleDialog({
             </div>
           </div>
           <div className="flex flex-wrap items-end gap-3">
-            <div className="grid gap-1.5">
-              <span className="text-sm font-medium" id="sale-delivery-label">
-                Delivery
-              </span>
-              <div
-                role="radiogroup"
-                aria-labelledby="sale-delivery-label"
-                className="inline-flex rounded-md border p-0.5"
-              >
-                {(
-                  [
-                    ["now", "Sell now"],
-                    ["later", "Reserve for later"],
-                  ] as const
-                ).map(([value, text]) => (
-                  <button
-                    key={value}
-                    type="button"
-                    role="radio"
-                    aria-checked={delivery === value}
-                    onClick={() => form.setValue("delivery", value)}
-                    className={cn(
-                      "min-h-8 rounded px-3 text-sm transition-colors",
-                      delivery === value
-                        ? "bg-primary text-primary-foreground"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {text}
-                  </button>
-                ))}
-              </div>
-            </div>
+            <SegmentedChoice
+              id="sale-delivery"
+              label="Delivery"
+              value={delivery}
+              onChange={(value) => form.setValue("delivery", value)}
+              options={DELIVERIES}
+            />
             {delivery === "later" && (
               <div className="grid gap-1.5">
                 <Label htmlFor="sale-due-date">Due date</Label>
@@ -657,25 +577,7 @@ export function RecordSaleDialog({
             )}
           </div>
 
-          <section aria-label="Items" className="grid gap-1.5">
-            {stockInventory.isPending ? (
-              <Skeleton className="h-20" />
-            ) : (
-              <LotLinesEditor
-                state={lines}
-                skus={skus}
-                where={sellingFromName}
-                idPrefix="sale"
-                lineTestId="sale-line"
-                emptyText={`No jars or products with stock ${sellingFromName}.`}
-                sizeHint={(sku) => {
-                  const oz = ozBySize.get(sku.jarSizeId ?? "");
-                  return oz ? ` · ${oz} oz` : "";
-                }}
-              />
-            )}
-            <FieldError message={lineError ?? undefined} />
-          </section>
+          <ShelfItemsSection shelf={shelf} idPrefix="sale" error={lineError} />
 
           <Disclosure
             open={showExtras}
@@ -799,42 +701,34 @@ export function RecordSaleDialog({
               . Confirm to record.
             </div>
           )}
-          <DialogFooter className="sm:items-center sm:justify-between">
-            <p className="text-sm text-muted-foreground" aria-live="polite" data-testid="sale-total">
-              {jarUnits > 0
-                ? `${jarUnits} ${jarUnits === 1 ? "jar" : "jars"}`
-                : `${totalUnits} ${totalUnits === 1 ? "unit" : "units"}`}
-              {jarUnits > 0 && totalUnits > jarUnits ? ` + ${totalUnits - jarUnits} more` : ""}
-              {discountAmount > 0 ? ` · ${formatMoney(discountAmount)} off` : ""}
-              {" · "}
-              <span className="text-base font-semibold tabular-nums text-foreground">
-                {formatMoney(total)}
-              </span>
-            </p>
-            <div className="flex flex-col-reverse gap-2 sm:flex-row">
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={mutation.isPending || lines.hasErrors}>
-                {mutation.isPending
-                  ? "Saving…"
-                  : confirming
-                    ? "Confirm sale"
-                    : delivery === "now"
-                      ? "Record sale"
-                      : "Reserve"}
-              </Button>
-            </div>
-          </DialogFooter>
+          <ShelfFormFooter
+            totalTestId="sale-total"
+            total={
+              <>
+                {unitsText(totalUnits, shelf.jars)}
+                {discountAmount > 0 ? ` · ${formatMoney(discountAmount)} off` : ""}
+                {" · "}
+                <span className="text-base font-semibold tabular-nums text-foreground">
+                  {formatMoney(total)}
+                </span>
+              </>
+            }
+            submitLabel={
+              mutation.isPending
+                ? "Saving…"
+                : confirming
+                  ? "Confirm sale"
+                  : delivery === "now"
+                    ? "Record sale"
+                    : "Reserve"
+            }
+            disabled={mutation.isPending || lines.hasErrors}
+            onCancel={() => onOpenChange(false)}
+          />
         </ShortcutForm>
       </DialogContent>
     </Dialog>
   );
-}
-
-function FieldError({ message }: { message?: string }) {
-  if (!message) return null;
-  return <p className="text-xs text-destructive">{message}</p>;
 }
 
 function ColonyEquipmentFields({

@@ -2,7 +2,7 @@
 
 /**
  * Quick-action dialogs for the honey ledger: Jar Honey, Bulk Use / Loss,
- * Give Away, and Adjust Jars. Record Sale lives in record-sale-dialog.tsx.
+ * and Adjust Jars. Record Sale and Give Away share a form: see shelf-form.tsx.
  */
 
 import * as React from "react";
@@ -33,23 +33,14 @@ import {
 import { ShortcutForm } from "@/components/ui/shortcut-form";
 import { Textarea } from "@/components/ui/textarea";
 
-import { Skeleton } from "@/components/ui/skeleton";
 import { useHarvestLots } from "@/features/commerce/api";
-import {
-  LotLinesEditor,
-  shelfSkus,
-  useLotLines,
-} from "@/features/commerce/lot-lines";
-import { useStockInventory } from "@/features/commerce/stock-locations-api";
 import { useUnits } from "@/lib/use-units";
-import { cn } from "@/lib/utils";
 
 import { parseHoneyWeight, parseNum, todayISO } from "./format";
 import {
   useAdjustJars,
   useHoneyLotBalances,
   useRecordBulkMovement,
-  useRecordGiveAway,
   useRecordJarring,
 } from "./hooks";
 import {
@@ -597,215 +588,6 @@ export function BulkMovementDialog({
 // recorded. The lines, the per-lot availability and the over-cap errors are
 // the consignment send dialog's (features/commerce/lot-lines), measured at
 // home, without its "any lot" escape hatch.
-
-const giveAwaySchema = z.object({
-  date: z.string().min(1, "Date is required"),
-  purpose: z.enum(["gift", "own_use"]),
-  reason: z.string(),
-  notes: z.string(),
-});
-type GiveAwayValues = z.infer<typeof giveAwaySchema>;
-
-const giveAwayDefaults = (): GiveAwayValues => ({
-  date: todayISO(),
-  purpose: "gift",
-  reason: "",
-  notes: "",
-});
-
-/**
- * Own use is a give-away to yourself: the same zero-revenue outflow, labelled
- * apart in Orders & register.
- */
-const GIVE_AWAY_PURPOSES = [
-  { value: "gift", label: "Gift / sample" },
-  { value: "own_use", label: "Own use / kept for myself" },
-] as const;
-
-export function GiveAwayDialog({
-  open,
-  onOpenChange,
-  inventory,
-}: QuickDialogProps) {
-  const mutation = useRecordGiveAway();
-  const stock = useStockInventory(open);
-  const form = useForm<GiveAwayValues>({
-    resolver: zodResolver(giveAwaySchema),
-    defaultValues: giveAwayDefaults(),
-  });
-  const homeId = stock.data?.locations.find((row) => row.isHome)?.id;
-  const skus = shelfSkus(stock.data?.items, homeId, { jarsOnly: true });
-  const lines = useLotLines(skus, { where: "at home" });
-  const { reset: resetLines } = lines;
-  const [lineError, setLineError] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    if (!open) return;
-    form.reset(giveAwayDefaults());
-    // Each opening is a new transaction draft.
-    resetLines();
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setLineError(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, resetLines]);
-
-  const ozBySize = new Map(inventory.map((row) => [row.jarSizeId, row.honeyOz ?? 0]));
-  const giveOz = lines.filled.reduce(
-    (sum, { sku, quantity }) => sum + (ozBySize.get(sku.jarSizeId ?? "") ?? 0) * quantity,
-    0,
-  );
-  const giveJars = lines.totalUnits;
-
-  const submitGiveAway = (resetAfter: boolean) => form.handleSubmit((values) => {
-    if (lines.hasErrors) return;
-    const jarLines = lines.filled.map(({ line, sku, quantity }) => ({
-      jarSizeId: sku.jarSizeId ?? "",
-      harvestLotId: line.lot,
-      quantity,
-    }));
-    if (jarLines.length === 0) {
-      setLineError("Add at least one jar.");
-      return;
-    }
-    setLineError(null);
-    mutation.mutate(
-      {
-        date: values.date,
-        lines: jarLines,
-        reason: values.reason.trim() || undefined,
-        notes: values.notes.trim() || undefined,
-        purpose: values.purpose,
-      },
-      {
-        onSuccess: () => {
-          if (resetAfter) {
-            // "Save and add another" keeps the purpose: a run of own-use
-            // entries stays own use.
-            form.reset({ ...giveAwayDefaults(), purpose: values.purpose });
-            resetLines();
-          } else onOpenChange(false);
-        },
-      },
-    );
-  });
-  const onSubmit = submitGiveAway(false);
-
-  const { errors } = form.formState;
-  const purpose = useWatch({ control: form.control, name: "purpose" });
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>Give away jars</DialogTitle>
-          <DialogDescription>
-            Record jars given away as gifts or samples, or kept for your own
-            use. Each line names the varietal / lot the jars come off. They
-            show in Orders &amp; register at $0 revenue.
-          </DialogDescription>
-        </DialogHeader>
-        <ShortcutForm
-          onSubmit={onSubmit}
-          onSubmitAndReset={submitGiveAway(true)}
-          onEscape={() => onOpenChange(false)}
-          className="grid gap-4"
-        >
-          <div className="grid gap-1.5">
-            <Label htmlFor="give-date">Date</Label>
-            <Input id="give-date" type="date" {...form.register("date")} />
-            <FieldError message={errors.date?.message} />
-          </div>
-          <div className="grid gap-1.5">
-            {stock.isPending ? (
-              <Skeleton className="h-20" />
-            ) : (
-              <LotLinesEditor
-                state={lines}
-                skus={skus}
-                where="at home"
-                idPrefix="give"
-                lineTestId="give-line"
-                emptyText="No jars with a lot are on hand at home."
-                sizeHint={(sku) => {
-                  const oz = ozBySize.get(sku.jarSizeId ?? "");
-                  return oz ? ` · ${oz} oz` : "";
-                }}
-              />
-            )}
-            <p className="text-xs text-muted-foreground" aria-live="polite">
-              {giveJars} {giveJars === 1 ? "jar" : "jars"} ·{" "}
-              {Math.round(giveOz * 10) / 10} oz
-            </p>
-            <FieldError message={lineError ?? undefined} />
-          </div>
-          <fieldset className="grid gap-1.5">
-            <legend className="mb-1.5 text-sm font-medium">Where they went</legend>
-            <div className="flex flex-wrap gap-2">
-              {GIVE_AWAY_PURPOSES.map((option) => (
-                <label
-                  key={option.value}
-                  className={cn(
-                    "flex min-h-11 cursor-pointer items-center gap-2 rounded-md border px-3 text-sm",
-                    purpose === option.value && "border-primary bg-primary/5",
-                  )}
-                >
-                  <input
-                    type="radio"
-                    value={option.value}
-                    className="size-4 accent-primary"
-                    {...form.register("purpose")}
-                  />
-                  {option.label}
-                </label>
-              ))}
-            </div>
-          </fieldset>
-          <div className="grid gap-1.5">
-            <Label htmlFor="give-reason">
-              {purpose === "own_use" ? "What for (optional)" : "Recipient / reason"}
-            </Label>
-            <Input
-              id="give-reason"
-              placeholder={
-                purpose === "own_use"
-                  ? "e.g. kitchen, baking"
-                  : "e.g. neighbors, farmers market samples"
-              }
-              {...form.register("reason")}
-            />
-          </div>
-          <div className="grid gap-1.5">
-            <Label htmlFor="give-notes">Notes</Label>
-            <Textarea
-              id="give-notes"
-              rows={2}
-              placeholder="Optional notes"
-              {...form.register("notes")}
-            />
-          </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              disabled={mutation.isPending || giveJars === 0 || lines.hasErrors}
-            >
-              {mutation.isPending
-                ? "Saving…"
-                : purpose === "own_use"
-                  ? "Record own use"
-                  : "Record give-away"}
-            </Button>
-          </DialogFooter>
-        </ShortcutForm>
-      </DialogContent>
-    </Dialog>
-  );
-}
 
 // --- Adjust Jars (a) ---
 

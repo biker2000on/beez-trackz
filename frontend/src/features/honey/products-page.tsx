@@ -146,7 +146,7 @@ export function HiveProductsPage() {
         }),
         catalogColumnHelper.accessor((r) => r.netGrams, {
           id: "netMass",
-          header: "Net mass",
+          header: "Net weight",
           meta: rightAligned,
           cell: ({ row }) =>
             row.original.netGrams != null
@@ -167,6 +167,11 @@ export function HiveProductsPage() {
               {item.kind === "propolis" && item.netGrams
                 ? propolisUnitsLeft(propolisOnHandGrams, item.netGrams)
                 : item.onHand}
+              {item.givenAway > 0 && (
+                <span className="ml-1 text-xs text-muted-foreground">
+                  ({item.givenAway} given away)
+                </span>
+              )}
               {item.adjusted !== 0 && (
                 <span className="ml-1 text-xs text-muted-foreground">
                   ({item.adjusted > 0 ? "+" : ""}
@@ -294,6 +299,14 @@ export function HiveProductsPage() {
                   <span className="ml-1 block text-xs text-muted-foreground">
                     {formatMoney(row.costPerUnit)}/unit
                   </span>
+                  {row.honeyCost > 0 && (
+                    <span className="ml-1 block text-xs text-muted-foreground">
+                      {formatMoney(row.honeyCost)} honey
+                      {row.ingredientCost > 0
+                        ? ` + ${formatMoney(row.ingredientCost)} expenses`
+                        : ""}
+                    </span>
+                  )}
                 </>
               ) : (
                 "—"
@@ -405,7 +418,7 @@ export function HiveProductsPage() {
             <h2 className="text-lg font-semibold">Batches</h2>
             <p className="text-sm text-muted-foreground">
               Creamed, hot honey, and mead consume honey pounds. Tincture consumes propolis.
-              Cost is the linked ingredient expenses plus the honey those pounds cost to make.
+              Cost is the linked expenses plus the honey, at what its harvest year cost per pound.
             </p>
           </div>
           <AddBatchDialog

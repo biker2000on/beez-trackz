@@ -1,8 +1,8 @@
 "use client";
 
 /**
- * Orders & register: every sale plus every jar that left at $0 — given away
- * or kept for your own use — newest first, from GET /sales/register.
+ * Orders & register: every sale plus every jar or product that left at $0 —
+ * given away or kept for your own use — newest first, from GET /sales/register.
  *
  * A give-away row is never revenue: it reads $0.00 with the jar count and a
  * muted "≈ $X retail" (the jars at each size's default price, value given).
@@ -117,8 +117,11 @@ function giveAwayLabel(giveAway: RegisterGiveAway): string {
   return giveAway.purpose === "own_use" ? "Own use" : "Given away";
 }
 
-function jarCount(n: number): string {
-  return `${n} ${n === 1 ? "jar" : "jars"}`;
+/** "5 jars", or "5 items" when some of them are hive products. */
+function giveAwayCount(giveAway: RegisterGiveAway): string {
+  const n = giveAway.totalJars;
+  const noun = giveAway.lines.some((line) => line.productId) ? "item" : "jar";
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
 /** "≈ $24.00 retail" (a floor, "+", when some sizes have no default price). */
@@ -203,7 +206,7 @@ export function SalesTab() {
                   <ul className="grid gap-0.5">
                     {giveAway.lines.map((line) => (
                       <li
-                        key={`${giveAway.id}-${line.jarSizeId}-${line.harvestLotId ?? ""}`}
+                        key={`${giveAway.id}-${line.jarSizeId ?? line.productId}-${line.harvestLotId ?? ""}`}
                         className={cn("text-sm", giveAway.reversed && "line-through")}
                       >
                         {line.quantity} × {line.label}
@@ -364,7 +367,7 @@ export function SalesTab() {
               <Dim entry={entry}>
                 {formatMoney(0)}
                 <p className="text-xs font-normal text-muted-foreground">
-                  {jarCount(entry.giveAway.totalJars)}
+                  {giveAwayCount(entry.giveAway)}
                   {retail ? ` · ${retail}` : ""}
                 </p>
               </Dim>
@@ -390,7 +393,7 @@ export function SalesTab() {
                     size="icon-sm"
                     className="text-muted-foreground hover:text-destructive"
                     aria-label={giveAway.purpose === "own_use" ? "Undo own use" : "Undo give-away"}
-                    title="Undo — put the jars back"
+                    title="Undo — put it back on the shelf"
                     onClick={() => setConfirmUndo(giveAway)}
                   >
                     <Undo2 className="size-4" />
@@ -542,7 +545,7 @@ export function SalesTab() {
     body = (
       <p className="py-8 text-center text-sm text-muted-foreground">
         {kind === "giveaways" ? (
-          "No jars given away or kept for own use yet."
+          "Nothing given away or kept for own use yet."
         ) : (
           <>
             No sales recorded yet. Press{" "}
@@ -574,7 +577,7 @@ export function SalesTab() {
   }
 
   const totals = register.data?.totals;
-  const zeroJars = totals ? totals.givenAwayJars + totals.ownUseJars : 0;
+  const zeroUnits = totals ? totals.givenAwayJars + totals.ownUseJars : 0;
 
   return (
     <div className="grid gap-3">
@@ -589,9 +592,9 @@ export function SalesTab() {
             <span className="font-medium text-foreground">
               {formatMoney(totals.revenue)} revenue
             </span>
-            {zeroJars > 0 && (
+            {zeroUnits > 0 && (
               <>
-                {" "}· {jarCount(totals.givenAwayJars)} given away
+                {" "}· {totals.givenAwayJars} given away
                 {totals.ownUseJars > 0 && `, ${totals.ownUseJars} own use`}{" "}
                 (≈ {formatMoney(totals.retailValueGiven)} retail, not revenue)
               </>
@@ -653,7 +656,7 @@ export function SalesTab() {
             </AlertDialogTitle>
             <AlertDialogDescription>
               {confirmUndo
-                ? `${jarCount(confirmUndo.totalJars)} from ${formatDate(confirmUndo.date)}${confirmUndo.recipient ? ` (${confirmUndo.recipient})` : ""} go back on the shelf at home.`
+                ? `${giveAwayCount(confirmUndo)} from ${formatDate(confirmUndo.date)}${confirmUndo.recipient ? ` (${confirmUndo.recipient})` : ""} ${confirmUndo.totalJars === 1 ? "goes" : "go"} back on the shelf at home.`
                 : ""}{" "}
               The row stays in the register marked undone; the ledger keeps both
               entries.

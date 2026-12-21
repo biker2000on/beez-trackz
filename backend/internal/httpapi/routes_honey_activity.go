@@ -330,12 +330,14 @@ var honeyActivityFeedSQL = `
 		       COALESCE(original.reason, o.reason) AS reason,
 		       o.reverses_operation_id,
 		       COALESCE(SUM(m.quantity) FILTER (WHERE m.item_id = $1), 0)::float8 AS bulk_lbs,
-		       COALESCE(SUM(m.quantity) FILTER (WHERE i.kind = 'jar'), 0)::int AS jars,
-		       MIN(js.label) FILTER (WHERE i.kind = 'jar') AS jar_label,
+		       COALESCE(SUM(m.quantity) FILTER (WHERE i.kind IN ('jar', 'catalog_product')), 0)::int AS jars,
+		       MIN(COALESCE(js.label, CONCAT_WS(' · ', pc.name, NULLIF(pc.size_label, ''))))
+		         FILTER (WHERE i.kind IN ('jar', 'catalog_product')) AS jar_label,
+		       COALESCE(bool_or(i.kind = 'catalog_product'), false) AS has_product,
 		       o.details ->> 'notes' AS notes,
 		       COALESCE(original.details, o.details) ->> 'purpose' AS purpose,
 		       COALESCE(bool_or(m.item_id = $1), false) AS has_bulk,
-		       COUNT(DISTINCT js.id)::int AS jar_size_count,
+		       COUNT(DISTINCT COALESCE(js.id, pc.id))::int AS jar_size_count,
 		       COALESCE(array_agg(DISTINCT 'jar:' || js.id::text)
 		                FILTER (WHERE js.id IS NOT NULL), '{}') AS jar_keys,
 		       MIN(loc.name) FILTER (WHERE m.quantity > 0) AS to_location,` +
@@ -346,8 +348,12 @@ var honeyActivityFeedSQL = `
 		JOIN inventory_items i ON i.id = m.item_id
 		JOIN inventory_locations loc ON loc.id = m.location_id
 		LEFT JOIN jar_sizes js ON js.item_id = i.id
+		LEFT JOIN product_catalog pc ON pc.item_id = i.id
 		` + honeyActivityLotSQL + `
-		WHERE (i.id = $1 OR i.kind = 'jar')
+		WHERE (i.id = $1 OR i.kind = 'jar'
+		       -- A product give-away belongs beside a jar one. A batch's own
+		       -- output does not: it already reads as the bulk honey it used.
+		       OR (i.kind = 'catalog_product' AND COALESCE(original.reason, o.reason) = 'give_away'))
 		  AND NOT (COALESCE(original.kind, o.kind) = 'sale_consume'
 		           AND COALESCE(original.source_type, o.source_type) = 'sale')
 		GROUP BY o.id, original.id
@@ -358,7 +364,8 @@ var honeyActivityFeedSQL = `
 		       jar_size_count + CASE WHEN has_bulk AND jar_size_count = 0 THEN 1 ELSE 0 END AS item_count,
 		       jar_keys || CASE WHEN has_bulk THEN ARRAY['bulk'] ELSE '{}'::text[] END AS item_keys,
 		       CASE WHEN jars <> 0 THEN jars::float8 ELSE bulk_lbs END AS qty_sort,
-		       CASE WHEN jars <> 0 THEN 'jars' WHEN bulk_lbs <> 0 THEN 'lbs' ELSE '' END AS qty_unit
+		       CASE WHEN jars <> 0 AND has_product THEN 'items'
+		            WHEN jars <> 0 THEN 'jars' WHEN bulk_lbs <> 0 THEN 'lbs' ELSE '' END AS qty_unit
 		FROM ops
 	),
 	sale_rows AS (

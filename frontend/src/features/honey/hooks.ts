@@ -289,10 +289,10 @@ export function useUpdateVarietal() {
   });
 }
 
-export interface GiveAwayLineBody extends JarLineBody {
-  /** The harvest lot (varietal) the jars come off. Required. */
-  harvestLotId: string;
-}
+/** Jars name the harvest lot (varietal) they come off; products have none. */
+export type GiveAwayLineBody =
+  | (JarLineBody & { harvestLotId: string })
+  | { productId: string; quantity: number };
 
 export interface GiveAwayBody {
   date: string;
@@ -307,21 +307,23 @@ export function useRecordGiveAway() {
   return useHoneyMutation({
     mutationFn: (body: GiveAwayBody) => api.post("/honey/give-away", body),
     successMessage: "Give-away recorded",
+    // "Not enough Pint: need 4, have 2" shows in the dialog, as for a sale.
+    silentError: true,
     // The register lives under ["honey"]; listed so the dependency is
     // explicit: a recorded give-away must show up there straight away.
-    invalidate: [["honey", "sales-register"]],
+    invalidate: [["honey", "sales-register"], ["products"]],
   });
 }
 
 /**
  * Undo a give-away (or own use) from the register. The ledger is append-only:
- * this records a reversing entry and the jars go back on the shelf.
+ * this records a reversing entry and everything goes back on the shelf.
  */
 export function useReverseGiveAway() {
   return useHoneyMutation({
     mutationFn: (id: string) => api.delete(`/honey/movements/${id}`),
-    successMessage: "Give-away undone — jars are back on the shelf",
-    invalidate: [["honey", "sales-register"]],
+    successMessage: "Give-away undone — everything is back on the shelf",
+    invalidate: [["honey", "sales-register"], ["products"]],
   });
 }
 

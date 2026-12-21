@@ -23,7 +23,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useHarvestLots } from "@/features/commerce/api";
-import { GRAMS_PER_OUNCE, parsePropolisMassInput } from "@/lib/units";
+import { GRAMS_PER_OUNCE, GRAMS_PER_POUND, parsePropolisMassInput } from "@/lib/units";
 import { useUnits } from "@/lib/use-units";
 
 import {
@@ -189,6 +189,12 @@ function AddBatchForm({
   if (outCount === null || !Number.isInteger(outCount) || outCount <= 0) {
     errors.out = "Enter how many you made, as a whole number.";
   }
+  // Weight out against weight in, so a miscount or a wrong jar weight shows.
+  const goneInLbs = (honeyUsed ?? 0) + (read.body.seedLbs ?? 0);
+  const jarredLbs =
+    honeyKind && selectedProduct?.netGrams && outCount && goneInLbs > 0
+      ? (outCount * selectedProduct.netGrams) / GRAMS_PER_POUND
+      : null;
   const shown = attempted ? errors : {};
   const shownDetails = attempted ? read.errors : {};
   const patchDetails = (patch: Partial<BatchDetailsValues>) =>
@@ -464,6 +470,8 @@ function AddBatchForm({
             {selectedProduct.sizeLabel ? ` ${selectedProduct.sizeLabel}` : ""}
             {" "}({selectedProduct.unit}
             {outCount === 1 ? "" : "s"})
+            {jarredLbs != null &&
+              ` · ${formatHoney(jarredLbs)} at ${formatPropolis(selectedProduct.netGrams)} each, from the ${formatHoney(goneInLbs)} that went in`}
           </p>
         )}
       </div>

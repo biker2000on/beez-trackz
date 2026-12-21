@@ -417,11 +417,13 @@ func (s *Server) honeyRecordBulkMovement(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
-// honeyGiveAwayLineReq is one give-away line: a jar size, a count, and the
-// harvest lot (varietal) the jars come off. The lot is required.
+// honeyGiveAwayLineReq is one give-away line: a count of either a jar size,
+// with the harvest lot (varietal) the jars come off, or a catalog product,
+// which has no lot to name.
 type honeyGiveAwayLineReq struct {
 	JarSizeID    string `json:"jarSizeId"`
 	HarvestLotID string `json:"harvestLotId"`
+	ProductID    string `json:"productId"`
 	Quantity     int    `json:"quantity"`
 }
 
@@ -431,7 +433,63 @@ type honeyGiveAwayLine struct {
 	Quantity     int
 }
 
-// honeyValidGiveAwayLines parses give-away lines, skipping blank ones, and
+// honeyValidGiveAwayProducts parses the product lines, merging repeats.
+func honeyValidGiveAwayProducts(lines []honeyGiveAwayLineReq) ([]production.ProductLine, error) {
+	index := map[uuid.UUID]int{}
+	out := make([]production.ProductLine, 0)
+	for _, l := range lines {
+		if l.ProductID == "" || l.Quantity <= 0 {
+			continue
+		}
+		if l.JarSizeID != "" {
+			return nil, errors.New("a line is a jar size or a product, not both")
+		}
+		id, err := uuid.Parse(l.ProductID)
+		if err != nil {
+			return nil, errors.New("invalid productId")
+		}
+		if i, ok := index[id]; ok {
+			out[i].Quantity += l.Quantity
+			continue
+		}
+		index[id] = len(out)
+		out = append(out, production.ProductLine{ProductID: id, Quantity: l.Quantity})
+	}
+	return out, nil
+}
+
+// honeyCheckGiveAwayProducts refuses products the home shelf cannot cover,
+// naming the first one short; "" means every line is covered.
+func honeyCheckGiveAwayProducts(
+	ctx context.Context, q inspectionQuerier, lines []production.ProductLine,
+) (string, error) {
+	for _, line := range lines {
+		var label, kind string
+		var have int
+		err := q.QueryRow(ctx, `
+			SELECT CONCAT_WS(' · ', p.name, NULLIF(p.size_label, '')), p.kind,
+			       COALESCE((SELECT SUM(a.available) FROM inventory_available a
+			                 JOIN inventory_locations l ON l.id = a.location_id
+			                 WHERE a.item_id = p.item_id AND l.is_home), 0)::int
+			FROM product_catalog p WHERE p.id = $1`, line.ProductID).Scan(&label, &kind, &have)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "invalid productId", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		// Raw propolis has no units on a shelf: it is weighed off the harvest.
+		if kind == saleKindPropolis {
+			return label + " is raw propolis, which is sold by weight and cannot be given away here", nil
+		}
+		if line.Quantity > have {
+			return fmt.Sprintf("Not enough %s: need %d, have %d", label, line.Quantity, have), nil
+		}
+	}
+	return "", nil
+}
+
+// honeyValidGiveAwayLines parses the jar lines, skipping blank ones, and
 // merges repeats of the same (size, lot) so the per-lot check sees the whole
 // draw. A line with a quantity and no lot is refused: a give-away says whose
 // honey went out, like a sale does.
@@ -465,7 +523,8 @@ func honeyValidGiveAwayLines(lines []honeyGiveAwayLineReq) ([]honeyGiveAwayLine,
 	return out, nil
 }
 
-// POST /honey/give-away {date, lines:[{jarSizeId, harvestLotId, quantity}], reason?, notes?, purpose?}
+// POST /honey/give-away {date, lines:[{jarSizeId, harvestLotId, quantity} |
+// {productId, quantity}], reason?, notes?, purpose?}
 //
 // purpose is "gift" (the default) or "own_use" — jars the beekeeper kept for
 // themselves. reason is the recipient / reason text.
@@ -491,8 +550,13 @@ func (s *Server) honeyRecordGiveAway(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if len(lines) == 0 {
-		writeError(w, http.StatusBadRequest, "Add at least one jar line")
+	products, err := honeyValidGiveAwayProducts(req.Lines)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(lines)+len(products) == 0 {
+		writeError(w, http.StatusBadRequest, "Add at least one jar or product line")
 		return
 	}
 	if req.Date == "" {
@@ -554,6 +618,11 @@ func (s *Server) honeyRecordGiveAway(w http.ResponseWriter, r *http.Request) {
 				JarSizeID: line.JarSizeID, Quantity: line.Quantity, HarvestLotID: &lot,
 			})
 		}
+		if message, err := honeyCheckGiveAwayProducts(ctx, uow, products); err != nil {
+			return err
+		} else if message != "" {
+			return equipBadRequest("%s", message)
+		}
 		notes := honeyTrimPtr(req.Notes)
 		recipient := honeyTrimPtr(req.Reason)
 		// The activity ledger shows notes, so a give-away with only a reason
@@ -562,7 +631,7 @@ func (s *Server) honeyRecordGiveAway(w http.ResponseWriter, r *http.Request) {
 			notes = recipient
 		}
 		_, err = commands.RecordGiveAwayFor(ctx, uow, production.GiveAwayInput{
-			Lines: jarLines, Date: date, Notes: notes,
+			Lines: jarLines, Products: products, Date: date, Notes: notes,
 			Purpose: req.Purpose, Recipient: recipient,
 		})
 		return err
@@ -1586,15 +1655,20 @@ func (s *Server) honeyTimelineHandler(w http.ResponseWriter, r *http.Request) {
 		       COALESCE(original.kind, o.kind), COALESCE(original.reason, o.reason),
 		       o.reverses_operation_id,
 		       COALESCE(SUM(m.quantity) FILTER (WHERE m.item_id = $2), 0)::float8 AS bulk_lbs,
-		       COALESCE(SUM(m.quantity) FILTER (WHERE i.kind = 'jar'), 0)::int AS jars,
-		       MIN(js.label) FILTER (WHERE i.kind = 'jar') AS jar_label,
+		       COALESCE(SUM(m.quantity) FILTER (WHERE i.kind IN ('jar', 'catalog_product')), 0)::int AS jars,
+		       MIN(COALESCE(js.label, CONCAT_WS(' · ', pc.name, NULLIF(pc.size_label, ''))))
+		         FILTER (WHERE i.kind IN ('jar', 'catalog_product')) AS jar_label,
 		       o.details ->> 'notes'
 		FROM inventory_operations o
 		LEFT JOIN inventory_operations original ON original.id = o.reverses_operation_id
 		JOIN inventory_movements m ON m.operation_id = o.id
 		JOIN inventory_items i ON i.id = m.item_id
 		LEFT JOIN jar_sizes js ON js.item_id = i.id
+		LEFT JOIN product_catalog pc ON pc.item_id = i.id
 		WHERE i.id = $2 OR i.kind = 'jar'
+		   -- A product give-away belongs beside a jar one. A batch's own output
+		   -- does not: the batch already reads as the bulk honey it used.
+		   OR (i.kind = 'catalog_product' AND COALESCE(original.reason, o.reason) = 'give_away')
 		GROUP BY o.id, original.id
 		ORDER BY o.occurred_at DESC, o.created_at DESC
 		LIMIT $1`, limit, production.HoneyBulkItemID)
