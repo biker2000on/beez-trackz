@@ -21,6 +21,7 @@ const (
 	FolioRefundsAndDeletionsTransform         = "folio-refunds-and-deletions-v1"
 	SaleCustomerNameSnapshotTransform         = "sale-customer-name-snapshot-v1"
 	FinanceCategoriesTransform                = "finance-categories-v1"
+	ProductBatchDetailsTransform              = "product-batch-details-v1"
 )
 
 // PostArtifactMigration is the format-v1 declaration for a schema migration
@@ -271,6 +272,15 @@ var PostArtifactMigrations = []PostArtifactMigration{
 			GeneratedColumns: []string{"created_at", "updated_at"},
 		}},
 		AddedReferenceChecks: []string{"finance_categories_created_by_fkey"},
+	},
+	{
+		LegacyMigration: 69, BaselineMigration: 16,
+		Name: ProductBatchDetailsTransform,
+		// A creamed honey batch's seed and cold rest, all nullable. An older
+		// artifact's batches restore with them NULL; nothing is derived.
+		AddedColumns: map[string][]string{
+			"product_batches": {"hold_days", "hold_temp_c", "seed_lbs", "seed_source"},
+		},
 	},
 }
 

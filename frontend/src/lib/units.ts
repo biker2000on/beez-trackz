@@ -145,6 +145,24 @@ export function formatTemperatureC(
   return qty(Math.round(celsius), "°C", `${Math.round(fahrenheit)}°F`);
 }
 
+/** The number to put in a temperature input (no unit suffix). */
+export function temperatureInputDisplay(
+  celsius: number | null | undefined,
+  temp: TemperatureUnit,
+): string {
+  if (celsius == null || !Number.isFinite(celsius)) return "";
+  return trimNumber(temp === "f" ? (celsius * 9) / 5 + 32 : celsius, 1);
+}
+
+/** Parse "55", "55 F" or "13°C"; a suffix always wins. Returns Celsius. */
+export function parseTemperatureInput(raw: string, preferred: TemperatureUnit): number | null {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*°?\s*([cf])?$/i.exec(raw.trim());
+  if (!match) return null;
+  const value = Number(match[1]);
+  const unit = match[2]?.toLowerCase() ?? preferred;
+  return unit === "f" ? fahrenheitToCelsius(value) : value;
+}
+
 /** Weather wind. Canonical: kilometers per hour. */
 export function formatWindKmh(
   kmh: number | null | undefined,

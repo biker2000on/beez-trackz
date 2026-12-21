@@ -521,10 +521,227 @@ test("a product batch picks a lot by pounds left and says what it leaves", async
   await expect(page.getByRole("option", { name: /2026-WILDFLOWER-01/ })).toHaveCount(0);
   await page.getByRole("option", { name: /2026-CLOVER-01/ }).click();
 
-  await dialog.getByLabel("Honey (lb)").fill("10");
+  await dialog.getByLabel("Honey (lb)", { exact: true }).fill("10");
   await expect(dialog.getByText("Uses 10 lb · leaves 32.25 lb in 2026-CLOVER-01")).toBeVisible();
 
-  await dialog.getByLabel("Honey (lb)").fill("50");
+  await dialog.getByLabel("Honey (lb)", { exact: true }).fill("50");
   await expect(dialog.getByText(/more than the 42.25 lb left in that lot/)).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Save batch" })).toBeEnabled();
+});
+
+/** The product and batch endpoints, stateful, over the shared mocks. */
+async function mockProducts(
+  page: Page,
+  products: Record<string, unknown>[],
+  batches: Record<string, unknown>[] = [],
+) {
+  const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
+  await mockApp(page);
+  await page.route(/\/api\/v1\/(products|product-batches|expenses)(\/[^/?]+)?(\?.*)?$/, async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.replace(/^.*\/api\/v1/, "");
+    if (request.method() === "GET") {
+      if (path === "/products") {
+        return route.fulfill({ json: { items: products, propolisOnHandGrams: 0 } });
+      }
+      if (path === "/product-batches") return route.fulfill({ json: batches });
+      return route.fulfill({
+        json: [
+          {
+            id: "expense-seed",
+            expenseDate: "2026-08-23",
+            category: "grocery",
+            description: "Creamed honey seed",
+            amount: 26.43,
+          },
+        ],
+      });
+    }
+    const body = request.postDataJSON() as Record<string, unknown>;
+    writes.push({ method: request.method(), path, body });
+    if (request.method() === "POST" && path === "/products") {
+      products.push({ ...catalog().items[0], sizeLabel: null, ...body, id: "product-new" });
+      return route.fulfill({ status: 201, json: { id: "product-new" } });
+    }
+    return route.fulfill({ json: { success: true, id: "new" } });
+  });
+  return writes;
+}
+
+test("a creamed honey batch starts from an empty catalog and records its seed and hold", async ({
+  page,
+}) => {
+  const writes = await mockProducts(page, []);
+  await page.goto("/production/products");
+  await page.getByRole("button", { name: "Record batch" }).click();
+  const dialog = page.getByRole("dialog", { name: "Record a batch" });
+  await expect(dialog.getByText("There is no creamed honey product yet.")).toBeVisible();
+
+  // Saving an incomplete batch says what is missing instead of doing nothing.
+  await dialog.getByRole("button", { name: "Save batch" }).click();
+  await expect(dialog.getByText("Add a creamed honey product first.")).toBeVisible();
+  await expect(dialog.getByText("Enter how much honey you used.")).toBeVisible();
+  await expect(dialog.getByText("Choose the harvest lot it came from.")).toBeVisible();
+  await expect(dialog.getByText("Enter how many you made, as a whole number.")).toBeVisible();
+  expect(writes).toHaveLength(0);
+
+  await dialog.getByLabel("Started").fill("2026-12-13");
+  await dialog.getByLabel("Honey (lb)", { exact: true }).fill("27");
+
+  // The product is added without leaving the batch, and is picked for it.
+  await dialog.getByRole("button", { name: "Add product" }).click();
+  const product = page.getByRole("dialog", { name: "Add catalog product" });
+  await expect(product.getByLabel("Kind")).toHaveValue("Creamed honey");
+  await product.getByLabel("Name").fill("Creamed Honey");
+  await product.getByRole("button", { name: "Save product" }).click();
+  await expect(product.getByText("Enter a price, 0 or more.")).toBeVisible();
+  await product.getByLabel("Default price").fill("12");
+  await product.getByLabel("Size (optional)").fill("half pint");
+  await product.getByRole("button", { name: "Save product" }).click();
+  await expect(product).toBeHidden();
+  await expect(dialog.getByRole("combobox", { name: "Product" })).toHaveText("Creamed Honey · half pint");
+  expect(writes.map((write) => write.path)).toEqual(["/products"]);
+
+  // Back closes only the dialog on top.
+  await dialog.getByRole("button", { name: "Add product" }).click();
+  await expect(product).toBeVisible();
+  await page.goBack();
+  await expect(product).toBeHidden();
+  await expect(dialog).toBeVisible();
+
+  // What was typed before adding the product is still there.
+  await expect(dialog.getByLabel("Honey (lb)", { exact: true })).toHaveValue("27");
+  await dialog.getByRole("combobox", { name: "Harvest lot" }).click();
+  await page.getByRole("option", { name: /2026-CLOVER-01/ }).click();
+  await dialog.getByLabel("Seed honey (lb)").fill("3");
+  await dialog.getByLabel("Seed source").fill("Store brand");
+  await dialog.getByLabel("Held at (°F)").fill("55");
+  await dialog.getByLabel("Days held").fill("7");
+  await expect(dialog.getByLabel("Finished (optional)")).toHaveValue("2026-12-20");
+  await dialog.getByRole("combobox", { name: /Seed and ingredient expenses/ }).click();
+  await page.getByRole("option", { name: /Creamed honey seed/ }).click();
+  await expect(dialog.getByRole("button", { name: "Unlink Creamed honey seed" })).toBeVisible();
+  await dialog.getByLabel("Quantity out (jar · half pint)").fill("48");
+  await dialog.getByRole("button", { name: "Save batch" }).click();
+  await expect(dialog).toBeHidden();
+
+  expect(writes[1]).toMatchObject({
+    method: "POST",
+    path: "/product-batches",
+    body: {
+      kind: "creamed_honey",
+      productId: "product-new",
+      harvestLotId: LOT_CLOVER,
+      startedAt: "2026-12-13",
+      finishedAt: "2026-12-20",
+      honeyLbs: 27,
+      seedLbs: 3,
+      seedSource: "Store brand",
+      holdDays: 7,
+      quantityOut: 48,
+      expenseIds: ["expense-seed"],
+    },
+  });
+  expect(writes[1].body.holdTempC).toBeCloseTo(12.78, 2);
+});
+
+test("a product can be edited and retired, and a retired one is not offered to a batch", async ({
+  page,
+}) => {
+  const products = [{ ...catalog().items[0] }];
+  const writes = await mockProducts(page, products);
+  await page.goto("/production/products");
+  const grid = page.getByRole("grid", { name: "Product catalog" }).or(
+    page.getByRole("table", { name: "Product catalog" }),
+  );
+  await grid.getByRole("button", { name: "Edit" }).click();
+  const dialog = page.getByRole("dialog", { name: "Edit Creamed honey" });
+  await expect(dialog.getByLabel("Name")).toHaveValue("Creamed honey");
+  await expect(dialog.getByLabel("Default price")).toHaveValue("12.00");
+  await expect(dialog.getByLabel("Kind")).toBeDisabled();
+  await dialog.getByLabel("Default price").fill("14.5");
+  await dialog.getByLabel("Size (optional)").fill("");
+  await dialog.getByRole("checkbox", { name: "Active" }).click();
+  products[0].isActive = false;
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(dialog).toBeHidden();
+  expect(writes).toEqual([
+    {
+      method: "PATCH",
+      path: `/products/${PRODUCT}`,
+      body: { name: "Creamed honey", unit: "jar", defaultPrice: 14.5, sizeLabel: "", isActive: false },
+    },
+  ]);
+
+  await expect(grid.getByText("inactive")).toBeVisible();
+  await page.getByRole("button", { name: "Record batch" }).click();
+  await expect(
+    page.getByRole("dialog", { name: "Record a batch" }).getByText("There is no creamed honey product yet."),
+  ).toBeVisible();
+});
+
+test("editing a batch sends back only what changed", async ({ page }) => {
+  const writes = await mockProducts(
+    page,
+    [{ ...catalog().items[0] }],
+    [
+      {
+        id: "batch-1",
+        kind: "creamed_honey",
+        productId: PRODUCT,
+        productName: "Creamed honey",
+        harvestLotId: LOT_CLOVER,
+        harvestLotCode: "2026-CLOVER-01",
+        startedAt: "2026-06-01T00:00:00Z",
+        finishedAt: null,
+        honeyLbs: 27,
+        waterLiters: null,
+        yeast: null,
+        vessel: null,
+        // Half a pound: shown in the input's own unit, never as a bare "8".
+        seedLbs: 0.5,
+        seedSource: null,
+        holdTempC: 12.777777777777779,
+        holdDays: null,
+        propolisHarvestId: null,
+        propolisAmount: null,
+        propolisUnit: null,
+        quantityOut: 48,
+        notes: null,
+        expenseIds: ["expense-seed"],
+        createdAt: AS_OF,
+        voidedAt: null,
+        voidReason: null,
+        ingredientCost: 26.43,
+        honeyCost: 0,
+        totalCost: 26.43,
+        costPerUnit: 0.55,
+      },
+    ],
+  );
+  await page.goto("/production/products/batches/batch-1");
+  await expect(page.getByText("In progress", { exact: true }).last()).toBeVisible();
+  await expect(page.getByText("Seed: 8 oz creamed honey")).toBeVisible();
+  await expect(page.getByText("Held at 55 °F")).toBeVisible();
+
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Edit batch details" });
+  await expect(dialog.getByLabel("Seed honey (lb)")).toHaveValue("0.5");
+  await expect(dialog.getByLabel("Held at (°F)")).toHaveValue("55");
+  await dialog.getByLabel("Days held").fill("0");
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(dialog.getByText("Enter whole days, 1 or more.")).toBeVisible();
+  expect(writes).toHaveLength(0);
+
+  await dialog.getByLabel("Days held").fill("7");
+  await dialog.getByLabel("Seed source").fill("Store brand");
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(dialog).toBeHidden();
+  expect(writes).toEqual([
+    {
+      method: "PATCH",
+      path: "/product-batches/batch-1",
+      body: { finishedAt: "2026-06-08", holdDays: 7, seedSource: "Store brand" },
+    },
+  ]);
 });

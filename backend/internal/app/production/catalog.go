@@ -199,15 +199,41 @@ func EnsureProductItem(ctx context.Context, uow *app.UnitOfWork, productID uuid.
 	if existing != nil {
 		return *existing, nil
 	}
-	label := name
-	if sizeLabel != nil && strings.TrimSpace(*sizeLabel) != "" {
-		label = name + " - " + strings.TrimSpace(*sizeLabel)
-	}
 	return ensureItem(ctx, uow, op, itemSpec{
-		Kind: "catalog_product", Name: label, Unit: "count", Scale: CountScale,
+		Kind: "catalog_product", Name: productItemName(name, sizeLabel), Unit: "count", Scale: CountScale,
 		LotTracked: true, SourceType: "product_catalog", SourceID: productID,
 		BackfillTable: "product_catalog",
 	})
+}
+
+func productItemName(name string, sizeLabel *string) string {
+	if size := trim(sizeLabel); size != nil {
+		return name + " - " + *size
+	}
+	return name
+}
+
+// SyncProductItemName carries a catalog rename onto the SKU's inventory item,
+// whose name the Stock pages read. A SKU with no item yet has nothing to sync:
+// EnsureProductItem names it when the first batch is made.
+func SyncProductItemName(ctx context.Context, uow *app.UnitOfWork, productID uuid.UUID) error {
+	const op = "rename product item"
+	var (
+		itemID    *uuid.UUID
+		name      string
+		sizeLabel *string
+	)
+	if err := uow.QueryRow(ctx,
+		`SELECT item_id, name, size_label FROM product_catalog WHERE id=$1`, productID).
+		Scan(&itemID, &name, &sizeLabel); err != nil {
+		return wrapDB(op, err)
+	}
+	if itemID == nil {
+		return nil
+	}
+	_, err := uow.Exec(ctx, `UPDATE inventory_items SET name=$2 WHERE id=$1`,
+		*itemID, productItemName(name, sizeLabel))
+	return wrapDB(op, err)
 }
 
 // EnsureEquipmentItem is the equipment counterpart. Equipment is

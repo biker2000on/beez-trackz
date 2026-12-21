@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -65,6 +66,7 @@ func (s *Server) mountProducts(r chi.Router) {
 
 	admin.Get("/product-batches", s.productBatchList)
 	admin.Post("/product-batches", s.productBatchCreate)
+	admin.Patch("/product-batches/{id}", s.productBatchUpdate)
 	// Undo, modelled on POST /bottling-runs/{id}/void: reverses what the batch
 	// consumed rather than deleting the row.
 	admin.Post("/product-batches/{id}/void", s.productBatchVoid)
@@ -499,16 +501,24 @@ func (s *Server) productUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	args = append(args, id)
-	tag, err := s.pool.Exec(r.Context(),
-		`UPDATE product_catalog SET `+strings.Join(sets, ", ")+fmt.Sprintf(` WHERE id=$%d`, n),
-		args...)
+	err = s.runInUnitOfWork(r, func(ctx context.Context, uow *app.UnitOfWork) error {
+		tag, err := uow.Exec(ctx,
+			`UPDATE product_catalog SET `+strings.Join(sets, ", ")+fmt.Sprintf(` WHERE id=$%d`, n),
+			args...)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return equipFail(http.StatusConflict, "a product with that name, kind, and size already exists")
+			}
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return equipFail(http.StatusNotFound, "product not found")
+		}
+		return production.SyncProductItemName(ctx, uow, id)
+	})
 	if err != nil {
-		writeDBError(w, err, "a product with that name, kind, and size already exists",
-			"database error")
-		return
-	}
-	if tag.RowsAffected() == 0 {
-		writeError(w, http.StatusNotFound, "product not found")
+		writeCommandError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
@@ -729,18 +739,24 @@ func (s *Server) propolisOnHandHandler(w http.ResponseWriter, r *http.Request) {
 // --- batches ---
 
 type productBatchRow struct {
-	ID                uuid.UUID   `json:"id"`
-	Kind              string      `json:"kind"`
-	ProductID         uuid.UUID   `json:"productId"`
-	ProductName       string      `json:"productName"`
-	HarvestLotID      *uuid.UUID  `json:"harvestLotId"`
-	HarvestLotCode    *string     `json:"harvestLotCode"`
-	StartedAt         time.Time   `json:"startedAt"`
-	FinishedAt        *time.Time  `json:"finishedAt"`
-	HoneyLbs          *float64    `json:"honeyLbs"`
-	WaterLiters       *float64    `json:"waterLiters"`
-	Yeast             *string     `json:"yeast"`
-	Vessel            *string     `json:"vessel"`
+	ID             uuid.UUID  `json:"id"`
+	Kind           string     `json:"kind"`
+	ProductID      uuid.UUID  `json:"productId"`
+	ProductName    string     `json:"productName"`
+	HarvestLotID   *uuid.UUID `json:"harvestLotId"`
+	HarvestLotCode *string    `json:"harvestLotCode"`
+	StartedAt      time.Time  `json:"startedAt"`
+	FinishedAt     *time.Time `json:"finishedAt"`
+	HoneyLbs       *float64   `json:"honeyLbs"`
+	WaterLiters    *float64   `json:"waterLiters"`
+	Yeast          *string    `json:"yeast"`
+	Vessel         *string    `json:"vessel"`
+	// SeedLbs is bought-in creamed honey stirred in to start the crystals. It
+	// is not bulk honey, so it is reported here and never in the ledger.
+	SeedLbs           *float64    `json:"seedLbs"`
+	SeedSource        *string     `json:"seedSource"`
+	HoldTempC         *float64    `json:"holdTempC"`
+	HoldDays          *int        `json:"holdDays"`
 	PropolisHarvestID *uuid.UUID  `json:"propolisHarvestId"`
 	PropolisAmount    *float64    `json:"propolisAmount"`
 	PropolisUnit      *string     `json:"propolisUnit"`
@@ -794,7 +810,8 @@ func (s *Server) productBatchList(w http.ResponseWriter, r *http.Request) {
 		SELECT b.id, b.kind, b.product_id, p.name, b.harvest_lot_id, lot.lot_code,
 		       b.started_at, b.finished_at, b.honey_lbs, b.water_liters, b.yeast, b.vessel,
 		       b.propolis_harvest_id, b.propolis_amount, b.propolis_unit,
-		       b.quantity_out, b.notes, b.created_at, b.voided_at, b.void_reason
+		       b.quantity_out, b.notes, b.created_at, b.voided_at, b.void_reason,
+		       b.seed_lbs, b.seed_source, b.hold_temp_c, b.hold_days
 		FROM product_batches b
 		JOIN product_catalog p ON p.id = b.product_id
 		LEFT JOIN harvest_lots lot ON lot.id = b.harvest_lot_id
@@ -814,7 +831,8 @@ func (s *Server) productBatchList(w http.ResponseWriter, r *http.Request) {
 			&row.HoneyLbs, &row.WaterLiters, &row.Yeast, &row.Vessel,
 			&row.PropolisHarvestID, &row.PropolisAmount, &row.PropolisUnit,
 			&row.QuantityOut, &row.Notes, &row.CreatedAt,
-			&row.VoidedAt, &row.VoidReason); err != nil {
+			&row.VoidedAt, &row.VoidReason,
+			&row.SeedLbs, &row.SeedSource, &row.HoldTempC, &row.HoldDays); err != nil {
 			writeError(w, http.StatusInternalServerError, "database error")
 			return
 		}
@@ -920,6 +938,10 @@ func (s *Server) productBatchCreate(w http.ResponseWriter, r *http.Request) {
 		WaterLiters       *float64    `json:"waterLiters"`
 		Yeast             *string     `json:"yeast"`
 		Vessel            *string     `json:"vessel"`
+		SeedLbs           *float64    `json:"seedLbs"`
+		SeedSource        *string     `json:"seedSource"`
+		HoldTempC         *float64    `json:"holdTempC"`
+		HoldDays          *int        `json:"holdDays"`
 		PropolisHarvestID *uuid.UUID  `json:"propolisHarvestId"`
 		PropolisAmount    *float64    `json:"propolisAmount"`
 		PropolisUnit      *string     `json:"propolisUnit"`
@@ -996,12 +1018,16 @@ func (s *Server) productBatchCreate(w http.ResponseWriter, r *http.Request) {
 		var err error
 		commandResult, err = production.RecordBatch(ctx, uow, production.RecordBatchInput{
 			BatchID: batchID, Kind: kind, ProductID: productID,
-			HarvestLotID: req.HarvestLotID, StartedAt: startedAt, FinishedAt: finishedAt,
-			HoneyLbs: req.HoneyLbs, WaterLiters: req.WaterLiters,
-			Yeast: honeyTrimPtr(req.Yeast), Vessel: honeyTrimPtr(req.Vessel),
+			HarvestLotID: req.HarvestLotID, StartedAt: startedAt, HoneyLbs: req.HoneyLbs,
 			PropolisHarvestID: req.PropolisHarvestID, PropolisAmount: req.PropolisAmount,
 			PropolisUnit: req.PropolisUnit, QuantityOut: req.QuantityOut,
-			Notes: honeyTrimPtr(req.Notes), ExpenseIDs: req.ExpenseIDs,
+			ExpenseIDs: req.ExpenseIDs,
+			BatchDetails: production.BatchDetails{
+				FinishedAt: finishedAt, SeedLbs: req.SeedLbs, SeedSource: req.SeedSource,
+				HoldTempC: req.HoldTempC, HoldDays: req.HoldDays,
+				WaterLiters: req.WaterLiters, Yeast: req.Yeast, Vessel: req.Vessel,
+				Notes: req.Notes,
+			},
 		})
 		return err
 	})
@@ -1010,6 +1036,78 @@ func (s *Server) productBatchCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, commandResult)
+}
+
+// PATCH /product-batches/{id} — correct how a batch was made, never what it
+// moved. A field left out stays as it is and an explicit null clears it. Honey,
+// lot, product, start date and quantity are ledger facts: the endpoint refuses
+// them by name, because dropping them silently would look like a saved edit.
+func (s *Server) productBatchUpdate(w http.ResponseWriter, r *http.Request) {
+	id, err := uuidParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var body map[string]json.RawMessage
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(body) == 0 {
+		writeError(w, http.StatusBadRequest, "no fields to update")
+		return
+	}
+	var (
+		next       production.BatchDetails
+		finishedAt *string
+		expenseIDs []uuid.UUID
+	)
+	fields := map[string]struct {
+		into  any
+		apply func(*production.BatchDetails)
+	}{
+		"finishedAt":  {&finishedAt, func(d *production.BatchDetails) { d.FinishedAt = next.FinishedAt }},
+		"seedLbs":     {&next.SeedLbs, func(d *production.BatchDetails) { d.SeedLbs = next.SeedLbs }},
+		"seedSource":  {&next.SeedSource, func(d *production.BatchDetails) { d.SeedSource = next.SeedSource }},
+		"holdTempC":   {&next.HoldTempC, func(d *production.BatchDetails) { d.HoldTempC = next.HoldTempC }},
+		"holdDays":    {&next.HoldDays, func(d *production.BatchDetails) { d.HoldDays = next.HoldDays }},
+		"waterLiters": {&next.WaterLiters, func(d *production.BatchDetails) { d.WaterLiters = next.WaterLiters }},
+		"yeast":       {&next.Yeast, func(d *production.BatchDetails) { d.Yeast = next.Yeast }},
+		"vessel":      {&next.Vessel, func(d *production.BatchDetails) { d.Vessel = next.Vessel }},
+		"notes":       {&next.Notes, func(d *production.BatchDetails) { d.Notes = next.Notes }},
+		"expenseIds":  {&expenseIDs, func(*production.BatchDetails) {}},
+	}
+	for name, raw := range body {
+		field, known := fields[name]
+		if !known {
+			writeError(w, http.StatusBadRequest,
+				name+" cannot be changed on a saved batch; void it and record it again")
+			return
+		}
+		if err := json.Unmarshal(raw, field.into); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid "+name)
+			return
+		}
+	}
+	if next.FinishedAt, err = parseDatePtr(finishedAt); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid finishedAt")
+		return
+	}
+	if _, sent := body["expenseIds"]; sent && expenseIDs == nil {
+		expenseIDs = []uuid.UUID{}
+	}
+	err = s.runInUnitOfWork(r, func(ctx context.Context, uow *app.UnitOfWork) error {
+		return production.UpdateBatchDetails(ctx, uow, id, func(d *production.BatchDetails) {
+			for name := range body {
+				fields[name].apply(d)
+			}
+		}, expenseIDs)
+	})
+	if err != nil {
+		writeCommandError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func productBatchHoneyReason(kind, productName string, lotCode *string) string {

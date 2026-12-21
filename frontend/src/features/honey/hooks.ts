@@ -395,9 +395,30 @@ export function useCreateProduct() {
       defaultPrice: number;
       sizeLabel?: string;
       netGrams?: number;
-    }) => api.post("/products", body),
+    }) => api.post<{ id: string }>("/products", body),
     successMessage: "Product saved",
     invalidate: [["products"]],
+  });
+}
+
+/** Kind is fixed once saved. An empty sizeLabel clears the size. */
+export function useUpdateProduct() {
+  return useHoneyMutation({
+    mutationFn: ({
+      id,
+      ...body
+    }: {
+      id: string;
+      name: string;
+      unit: string;
+      defaultPrice: number;
+      sizeLabel: string;
+      isActive: boolean;
+      netGrams?: number;
+      clearNetGrams?: boolean;
+    }) => api.patch(`/products/${id}`, body),
+    successMessage: "Product updated",
+    invalidate: [["products"], ["product-batches"], ["workbench"]],
   });
 }
 
@@ -428,6 +449,10 @@ export function useCreateProductBatch() {
       waterLiters?: number;
       yeast?: string;
       vessel?: string;
+      seedLbs?: number;
+      seedSource?: string;
+      holdTempC?: number;
+      holdDays?: number;
       propolisHarvestId?: string;
       propolisAmount?: number;
       propolisUnit?: "grams" | "ounces";
@@ -437,6 +462,32 @@ export function useCreateProductBatch() {
     }) => api.post("/product-batches", body),
     successMessage: "Batch recorded",
     invalidate: [["product-batches"], ["products"], ["honey"], ["propolis-harvests"]],
+  });
+}
+
+/**
+ * What can be corrected on a saved batch: how it was made, never what it moved.
+ * A missing key is left alone and null clears it.
+ */
+export interface ProductBatchDetailsBody {
+  finishedAt?: string | null;
+  seedLbs?: number | null;
+  seedSource?: string | null;
+  holdTempC?: number | null;
+  holdDays?: number | null;
+  waterLiters?: number | null;
+  yeast?: string | null;
+  vessel?: string | null;
+  notes?: string | null;
+  expenseIds?: string[];
+}
+
+export function useUpdateProductBatch() {
+  return useHoneyMutation({
+    mutationFn: ({ id, body }: { id: string; body: ProductBatchDetailsBody }) =>
+      api.patch(`/product-batches/${id}`, body),
+    successMessage: "Batch updated",
+    invalidate: [["product-batches"]],
   });
 }
 
