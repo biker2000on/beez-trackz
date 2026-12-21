@@ -106,13 +106,18 @@ export interface CatalogProduct {
   unit: string;
   defaultPrice: number;
   sizeLabel: string | null;
-  /** Net propolis grams per unit; required for propolis, optional for tincture. */
+  /**
+   * Net grams per unit: propolis for propolis (required) and tincture, honey
+   * for creamed and hot honey.
+   */
   netGrams: number | null;
   isActive: boolean;
   made: number;
   sold: number;
   /** Net of the adjustment ledger: shrink is negative, found stock positive. */
   adjusted: number;
+  /** Left at $0: gifts and own use. */
+  givenAway: number;
   onHand: number;
   inStock: boolean;
   createdAt: string;
@@ -168,6 +173,8 @@ export interface ProductBatch {
   ingredientCost: number;
   /** Consumed pounds valued at the cost per harvested pound. */
   honeyCost: number;
+  /** The harvest year whose cost per pound priced the honey. */
+  honeyCostYear: number | null;
   totalCost: number;
   costPerUnit: number;
 }
@@ -213,17 +220,19 @@ export interface HoneySale {
   lineItems: SaleLineItem[];
 }
 
-/** A give-away's purpose: a gift, or jars kept for the beekeeper's own use. */
+/** A give-away's purpose: a gift, or kept for the beekeeper's own use. */
 export type GiveAwayPurpose = "gift" | "own_use";
 
+/** A jar size or a hive product; exactly one id is set. */
 export interface RegisterGiveAwayLine {
-  jarSizeId: string;
+  jarSizeId: string | null;
+  productId: string | null;
   label: string;
   harvestLotId: string | null;
   lotCode: string | null;
   varietal: string | null;
   quantity: number;
-  /** The size's default price; null when the size has none. */
+  /** The size's or product's default price; null when it has none. */
   unitRetailPrice: number | null;
   /** quantity × default price — value given, never revenue. */
   retailValue: number | null;

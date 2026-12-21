@@ -96,6 +96,14 @@ type JarLine struct {
 	HarvestLotID *uuid.UUID
 }
 
+// ProductLine is one catalog product (creamed honey, a tincture) and a whole
+// number of units. Its lots are its batches, so there is no varietal to name:
+// units come off the oldest batch first, as they do for a sale.
+type ProductLine struct {
+	ProductID uuid.UUID
+	Quantity  int
+}
+
 // RecordGiveAway takes jars off the home shelf with reason give_away
 // (spec 6.1). Every line names the harvest lot (varietal) the jars come off
 // and draws from that lot only, so a gift is as traceable as a sale: there is
@@ -126,9 +134,10 @@ func ValidGiveAwayPurpose(purpose string) bool {
 
 // GiveAwayInput is a give-away with its purpose and recipient.
 type GiveAwayInput struct {
-	Lines []JarLine
-	Date  time.Time
-	Notes *string
+	Lines    []JarLine
+	Products []ProductLine
+	Date     time.Time
+	Notes    *string
 	// Purpose is GiveAwayPurposeGift (the default) or GiveAwayPurposeOwnUse.
 	Purpose string
 	// Recipient is who the jars went to, or why ("neighbors", "samples").
@@ -157,8 +166,8 @@ func (s *Service) RecordGiveAwayFor(
 	if input.Recipient != nil && *input.Recipient != "" {
 		extra["recipient"] = *input.Recipient
 	}
-	return s.recordJarWithdrawal(ctx, uow, "honey_give_away", "give_away",
-		ReasonGiveAway, input.Lines, input.Date, input.Notes, extra, guards)
+	return s.recordShelfWithdrawal(ctx, uow, "honey_give_away", "give_away",
+		ReasonGiveAway, input.Lines, input.Products, input.Date, input.Notes, extra, guards)
 }
 
 // AdjustJarCounts corrects a miscount (spec 6.1: count_adjust with reason
@@ -252,14 +261,16 @@ func (s *Service) AdjustJarCounts(
 	return recorded.Operation.ID, nil
 }
 
-func (s *Service) recordJarWithdrawal(
+// recordShelfWithdrawal takes jars and catalog products off the home shelf in
+// one shrink operation, so one reversal puts all of them back.
+func (s *Service) recordShelfWithdrawal(
 	ctx context.Context, uow *app.UnitOfWork,
-	sourceType, command, reason string, lines []JarLine, date time.Time,
+	sourceType, command, reason string, lines []JarLine, products []ProductLine, date time.Time,
 	notes *string, extra map[string]any, guards []Guard,
 ) (uuid.UUID, error) {
-	const op = "record jar withdrawal"
-	if len(lines) == 0 {
-		return uuid.Nil, app.Invalid(op, "add at least one jar line")
+	const op = "record shelf withdrawal"
+	if len(lines)+len(products) == 0 {
+		return uuid.Nil, app.Invalid(op, "add at least one line")
 	}
 	if err := runGuards(ctx, uow, guards); err != nil {
 		return uuid.Nil, err
@@ -269,7 +280,17 @@ func (s *Service) recordJarWithdrawal(
 		return uuid.Nil, err
 	}
 	operationID := uuid.New()
-	movements := make([]inventory.Movement, 0, len(lines))
+	movements := make([]inventory.Movement, 0, len(lines)+len(products))
+	take := func(itemID uuid.UUID, allocations []Allocation) {
+		for _, allocation := range allocations {
+			lotID := allocation.LotID
+			movements = append(movements, inventory.Movement{
+				Tuple:         inventory.Tuple{ItemID: itemID, LocationID: home, LotID: &lotID},
+				Quantity:      Negate(Quantity(allocation.Quantity)),
+				QuantityScale: CountScale,
+			})
+		}
+	}
 	inferred := false
 	for _, line := range lines {
 		if line.Quantity <= 0 {
@@ -303,17 +324,28 @@ func (s *Service) recordJarWithdrawal(
 				inferred = true
 			}
 		}
-		for _, allocation := range allocations {
-			lotID := allocation.LotID
-			movements = append(movements, inventory.Movement{
-				Tuple:         inventory.Tuple{ItemID: itemID, LocationID: home, LotID: &lotID},
-				Quantity:      Negate(Quantity(allocation.Quantity)),
-				QuantityScale: CountScale,
-			})
+		take(itemID, allocations)
+	}
+	for _, line := range products {
+		if line.Quantity <= 0 {
+			continue
 		}
+		itemID, err := EnsureProductItem(ctx, uow, line.ProductID)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		allocations, method, err := AllocateFIFO(ctx, uow, "inventory_balances",
+			itemID, home, line.Quantity, nil)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if method == MethodFIFOInferred {
+			inferred = true
+		}
+		take(itemID, allocations)
 	}
 	if len(movements) == 0 {
-		return uuid.Nil, app.Invalid(op, "add at least one jar line")
+		return uuid.Nil, app.Invalid(op, "add at least one line")
 	}
 	details := detailNotes(notes)
 	for key, value := range extra {

@@ -350,7 +350,7 @@ test("give-aways and own use sit between the sales at $0 with their retail value
   // Revenue is the sale only; the jars given are stated apart, as value.
   const totals = page.getByTestId("register-totals");
   await expect(totals).toContainText("1 sale · $24.00 revenue");
-  await expect(totals).toContainText("2 jars given away, 1 own use");
+  await expect(totals).toContainText("2 given away, 1 own use");
   await expect(totals).toContainText("≈ $30.00 retail, not revenue");
 });
 
@@ -397,10 +397,10 @@ test("jars kept for own use appear in the register as soon as they are recorded"
 
   await page.getByRole("button", { name: "Record" }).click();
   await page.getByRole("menuitem", { name: /Give away/ }).click();
-  const dialog = page.getByRole("dialog", { name: "Give away jars" });
+  const dialog = page.getByRole("dialog", { name: "Record a give-away" });
   await expect(dialog).toBeVisible();
 
-  await dialog.getByRole("radio", { name: "Own use / kept for myself" }).check();
+  await dialog.getByRole("radio", { name: "Own use" }).click();
   await dialog.getByRole("combobox", { name: "Line 1 size" }).click();
   await page.getByRole("option", { name: /Pint/ }).click();
   await dialog.getByRole("textbox", { name: "Line 1 quantity" }).fill("3");
@@ -446,7 +446,7 @@ test("a give-away is undone from its row after a confirmation", async ({ page })
   // The row stays, marked undone, with no undo action left.
   await expect(gift).toContainText("Undone");
   await expect(gift.getByRole("button", { name: "Undo give-away" })).toHaveCount(0);
-  await expect(page.getByTestId("register-totals")).not.toContainText("2 jars given away");
+  await expect(page.getByTestId("register-totals")).not.toContainText("2 given away");
 });
 
 test("on a phone each give-away is a card with its badge and undo action", async ({ page }) => {

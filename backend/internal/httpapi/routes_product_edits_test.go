@@ -210,3 +210,69 @@ func TestProductEditRenamesItsStockItem(t *testing.T) {
 		t.Errorf("missing product = %d, want 404", code)
 	}
 }
+
+func TestHoneyRateFallsBackToTheLastHarvestYear(t *testing.T) {
+	rates := map[int]float64{2025: 2, 2026: 3}
+	for year, want := range map[int]struct {
+		year int
+		rate float64
+	}{2024: {0, 0}, 2025: {2025, 2}, 2026: {2026, 3}, 2028: {2026, 3}} {
+		if gotYear, gotRate := productHoneyRateFor(rates, year); gotYear != want.year || gotRate != want.rate {
+			t.Errorf("honey of %d = %d at %v, want %d at %v", year, gotYear, gotRate, want.year, want.rate)
+		}
+	}
+}
+
+// Honey is priced by the year it was harvested: spending from before the first
+// recorded harvest, and from other seasons, stays off the batch.
+func TestBatchHoneyIsPricedAtItsHarvestYear(t *testing.T) {
+	server := honeyTestServer(t)
+	seedHarvest(t, server, 100)
+	ctx := context.Background()
+	for _, statement := range []string{
+		`UPDATE honey_harvests SET date='2026-07-19'`,
+		`INSERT INTO honey_harvests (hive_id, date, super_weight_before, super_weight_after, calculated_honey_weight)
+		 SELECT hive_id, '2025-07-10', 50, 0, 50 FROM honey_harvests LIMIT 1`,
+		`INSERT INTO expenses (expense_date, category, description, amount_cents) VALUES
+		 ('2021-04-01', 'equipment', 'extractor', 900000),
+		 ('2025-04-01', 'other', 'last season', 10000),
+		 ('2026-04-01', 'other', 'this season', 34000)`,
+	} {
+		if _, err := server.pool.Exec(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed := seedBatchExpense(t, server, "Creamed honey seed", 2643)
+	lotID := seedFixtureLot(t, server, 50)
+	productID := seedCreamedProduct(t, server)
+	response, body := call(t, server.productBatchCreate, adminRequest(
+		http.MethodPost, "/api/v1/product-batches", map[string]any{
+			"kind": "creamed_honey", "productId": productID.String(), "harvestLotId": lotID.String(),
+			"startedAt": "2026-12-13", "honeyLbs": 27, "quantityOut": 48,
+			"expenseIds": []string{seed.String()},
+		}))
+	if response.Code != http.StatusCreated {
+		t.Fatalf("create batch = %d %v", response.Code, body)
+	}
+
+	// $340 over 100 lb is $3.40 a pound, whatever 2021 and 2025 spent.
+	price := func(extracted string) map[string]any {
+		if _, err := server.pool.Exec(ctx,
+			`UPDATE harvest_lots SET extraction_date=$1::date WHERE id=$2`, extracted, lotID); err != nil {
+			t.Fatal(err)
+		}
+		return onlyBatch(t, server)
+	}
+	if row := price("2026-07-19"); row["honeyCost"] != 91.80 || row["honeyCostYear"] != 2026.0 ||
+		row["totalCost"] != 118.23 {
+		t.Errorf("2026 honey = %v in %v, total %v; want 91.80 in 2026, 118.23",
+			row["honeyCost"], row["honeyCostYear"], row["totalCost"])
+	}
+	// The lot decides, not the day the batch was made.
+	if row := price("2025-07-10"); row["honeyCost"] != 54.00 || row["honeyCostYear"] != 2025.0 {
+		t.Errorf("2025 honey = %v in %v, want 54.00 in 2025", row["honeyCost"], row["honeyCostYear"])
+	}
+	if row := price("2024-07-10"); row["honeyCost"] != 0.0 || row["honeyCostYear"] != nil {
+		t.Errorf("honey from before any harvest = %v in %v, want unpriced", row["honeyCost"], row["honeyCostYear"])
+	}
+}

@@ -35,9 +35,9 @@ import { useJarInventory } from "./hooks";
 import {
   AdjustJarsDialog,
   BulkMovementDialog,
-  GiveAwayDialog,
   JarHoneyDialog,
 } from "./movement-dialogs";
+import { GiveAwayDialog } from "./give-away-dialog";
 import { RecordSaleDialog } from "./record-sale-dialog";
 
 type QuickAction = "jar" | "sale" | "use" | "loss" | "give" | "adjust";
@@ -69,7 +69,7 @@ export function HoneyQuickActions({
   useShortcut("s", "Record a sale", () => setDialog("sale"));
   useShortcut("u", "Use bulk honey", () => setDialog("use"));
   useShortcut("l", "Record a loss", () => setDialog("loss"));
-  useShortcut("v", "Give away jars", () => setDialog("give"));
+  useShortcut("v", "Record a give-away", () => setDialog("give"));
   useShortcut("a", "Adjust jar counts", () => setDialog("adjust"));
 
   function closeDialog(open: boolean) {

@@ -440,10 +440,10 @@ test("giving jars away names the lot of every line and totals jars · oz", async
 
   await page.getByRole("button", { name: "Record" }).click();
   await page.getByRole("menuitem", { name: /Give away/ }).click();
-  const dialog = page.getByRole("dialog", { name: "Give away jars" });
+  const dialog = page.getByRole("dialog", { name: "Record a give-away" });
   await expect(dialog).toBeVisible();
 
-  await expect(dialog.getByText("0 jars · 0 oz")).toBeVisible();
+  await expect(dialog.getByTestId("give-total")).toHaveText("0 jars");
   await dialog.getByRole("combobox", { name: "Line 1 size" }).click();
   await expect(page.getByRole("option", { name: /Quart/ })).toHaveCount(0);
   await page.getByRole("option", { name: /Pint · 22 oz · 12 left at home/ }).click();
@@ -465,6 +465,161 @@ test("giving jars away names the lot of every line and totals jars · oz", async
   expect(posted[0].body).toMatchObject({
     lines: [{ jarSizeId: JAR_PINT, harvestLotId: LOT_CLOVER, quantity: 6 }],
   });
+});
+
+/** Creamed honey standing at home, with the weight one jar holds. */
+async function mockCreamedStock(page: Page, netGrams: number | null) {
+  const stock = stockInventory();
+  await page.route("**/api/v1/stock-locations/inventory*", (route) =>
+    route.fulfill({
+      json: {
+        ...stock,
+        items: [
+          ...stock.items,
+          {
+            jarSizeId: null,
+            productId: PRODUCT,
+            label: "Creamed honey · half pint",
+            kind: "creamed_honey",
+            unitPrice: 12,
+            total: 48,
+            byLocation: { [HOME]: 48 },
+            lots: [],
+          },
+        ],
+      },
+    }),
+  );
+  const base = catalog();
+  await page.route(/\/api\/v1\/products(\?.*)?$/, (route) =>
+    route.fulfill({
+      json: {
+        ...base,
+        items: [{ ...base.items[0], sizeLabel: "half pint", netGrams, made: 48, onHand: 48, inStock: true }],
+      },
+    }),
+  );
+}
+
+test("the sale and give-away forms offer the same shelf, creamed honey included", async ({
+  page,
+}) => {
+  const posted: Posted[] = [];
+  await mockApp(page, posted);
+  await mockCreamedStock(page, 283.495);
+  await page.goto("/sales");
+
+  const offered: Record<string, string[]> = {};
+  for (const [item, title] of [
+    [/Record sale/, "Record a sale"],
+    [/Give away/, "Record a give-away"],
+  ] as const) {
+    await page.getByRole("button", { name: "Record" }).click();
+    await page.getByRole("menuitem", { name: item }).click();
+    const dialog = page.getByRole("dialog", { name: title });
+    await dialog.getByRole("combobox", { name: "Line 1 size" }).click();
+    await expect(
+      page.getByRole("option", { name: "Creamed honey · half pint · 10 oz · 48 left at home" }),
+    ).toBeVisible();
+    offered[title] = await page.getByRole("option").allInnerTexts();
+    await page.keyboard.press("Escape");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+  }
+  expect(offered["Record a give-away"]).toEqual(offered["Record a sale"]);
+
+  // A pint and two jars of creamed honey go out in one entry.
+  await page.getByRole("button", { name: "Record" }).click();
+  await page.getByRole("menuitem", { name: /Give away/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Record a give-away" });
+  await dialog.getByRole("combobox", { name: "Line 1 size" }).click();
+  await page.getByRole("option", { name: /Creamed honey/ }).click();
+  await dialog.getByRole("textbox", { name: "Line 1 quantity" }).fill("49");
+  await expect(dialog.getByText(/Only 48 left at home/)).toBeVisible();
+  await dialog.getByRole("textbox", { name: "Line 1 quantity" }).fill("2");
+  await dialog.getByRole("button", { name: "Add a line" }).click();
+  await dialog.getByRole("combobox", { name: "Line 2 size" }).click();
+  await page.getByRole("option", { name: /Pint · 22 oz/ }).click();
+  await dialog.getByRole("textbox", { name: "Line 2 quantity" }).fill("1");
+  await expect(dialog.getByTestId("give-total")).toHaveText("3 jars · 42 oz");
+  await dialog.getByLabel("Recipient / reason").fill("Neighbors");
+  await dialog.getByRole("button", { name: "Record give-away" }).click();
+
+  await expect.poll(() => posted.length).toBe(1);
+  expect(posted[0].path).toBe("/api/v1/honey/give-away");
+  expect(posted[0].body).toMatchObject({
+    purpose: "gift",
+    reason: "Neighbors",
+    lines: [
+      { productId: PRODUCT, quantity: 2 },
+      { jarSizeId: JAR_PINT, harvestLotId: LOT_CLOVER, quantity: 1 },
+    ],
+  });
+});
+
+test("a refused give-away says why in the form and keeps what was typed", async ({ page }) => {
+  await mockApp(page);
+  await mockCreamedStock(page, null);
+  await page.route("**/api/v1/honey/give-away", (route) =>
+    route.fulfill({
+      status: 400,
+      json: { error: "Not enough Creamed honey · half pint: need 2, have 1" },
+    }),
+  );
+  await page.goto("/sales");
+  await page.getByRole("button", { name: "Record" }).click();
+  await page.getByRole("menuitem", { name: /Give away/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Record a give-away" });
+  await dialog.getByRole("combobox", { name: "Line 1 size" }).click();
+  // No weight on record: none is claimed.
+  await page.getByRole("option", { name: "Creamed honey · half pint · 48 left at home" }).click();
+  await dialog.getByRole("textbox", { name: "Line 1 quantity" }).fill("2");
+  await expect(dialog.getByTestId("give-total")).toHaveText("2 jars");
+  await dialog.getByRole("button", { name: "Record give-away" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("need 2, have 1");
+  await expect(dialog.getByRole("textbox", { name: "Line 1 quantity" })).toHaveValue("2");
+});
+
+test("a creamed honey product carries an editable weight per jar", async ({ page }) => {
+  const posted: Posted[] = [];
+  await mockApp(page, posted);
+  await mockCreamedStock(page, null);
+  await page.goto("/production/products");
+
+  const row = page.getByRole("row").filter({ hasText: "Creamed honey" }).first();
+  await row.getByRole("button", { name: /Edit/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Edit Creamed honey" });
+  await dialog.getByLabel("Honey per jar (oz, optional)").fill("10");
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect.poll(() => posted.length).toBe(1);
+  expect(posted[0].path).toBe(`/api/v1/products/${PRODUCT}`);
+  expect((posted[0].body as { netGrams: number }).netGrams).toBeCloseTo(283.495, 2);
+});
+
+test("a batch says what its cost is made of", async ({ page }) => {
+  const id = "ba7c4ba7-0000-4000-8000-000000000001";
+  await mockApp(page);
+  await page.route("**/api/v1/product-batches", (route) =>
+    route.fulfill({
+      json: [
+        {
+          id, kind: "creamed_honey", productId: PRODUCT, productName: "Creamed honey",
+          harvestLotId: LOT_WILDFLOWER, harvestLotCode: "2026-WILDFLOWER-01",
+          startedAt: "2026-12-13T00:00:00Z", finishedAt: "2026-12-20T00:00:00Z",
+          honeyLbs: 27, waterLiters: null, yeast: null, vessel: null,
+          propolisHarvestId: null, propolisAmount: null, propolisUnit: null,
+          seedLbs: 3, seedSource: "Store brand", holdTempC: 12.8, holdDays: 7,
+          quantityOut: 48, notes: null, voidedAt: null, voidReason: null, expenseIds: [],
+          honeyCost: 92.1, honeyCostYear: 2026, ingredientCost: 26.43, totalCost: 118.53, costPerUnit: 2.47,
+          createdAt: AS_OF,
+        },
+      ],
+    }),
+  );
+  await page.goto(`/production/products/batches/${id}`);
+  await expect(page.getByText("$92.10 for 27 lb of your honey, at $3.41/lb")).toBeVisible();
+  await expect(page.getByText("$26.43 of expenses linked to this batch")).toBeVisible();
+  await expect(page.getByText(/not money spent on this batch: all 2026 expenses/)).toBeVisible();
 });
 
 test("market day lists one row per varietal × size × lot with stock and posts each row's lot", async ({

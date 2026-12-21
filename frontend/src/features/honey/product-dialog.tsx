@@ -105,7 +105,8 @@ function ProductForm({
   const [attempted, setAttempted] = React.useState(false);
 
   const kindLocked = product !== undefined || fixedKind !== undefined;
-  const showNetGrams = kind === "propolis" || kind === "tincture";
+  const honeyWeight = kind === "creamed_honey" || kind === "hot_honey";
+  const showNetGrams = honeyWeight || kind === "propolis" || kind === "tincture";
   const netGramsText = netGramsInput ?? netGramsDisplay(product?.netGrams ?? null, units);
   const netGrams = parsePropolisMassInput(netGramsText, units);
   const parsedPrice = parseNum(price);
@@ -232,7 +233,9 @@ function ProductForm({
       {showNetGrams && (
         <div className="grid gap-1.5">
           <Label htmlFor={`${idPrefix}-net`}>
-            Net mass {kind === "propolis" ? "" : "(optional)"} ({propolisSuffix})
+            {honeyWeight
+              ? `Honey per ${unit === "each" ? "unit" : unit} (${propolisSuffix}, optional)`
+              : `Net mass${kind === "propolis" ? "" : " (optional)"} (${propolisSuffix})`}
           </Label>
           <Input
             id={`${idPrefix}-net`}
@@ -245,7 +248,9 @@ function ProductForm({
           />
           <FormError id={`${idPrefix}-net-error`} message={shown.netGrams} />
           <p className="text-xs text-muted-foreground">
-            {kind === "propolis"
+            {honeyWeight
+              ? "The net weight on the label, seed included. Suffixes like 340 g are accepted."
+              : kind === "propolis"
               ? "Raw propolis per unit sold; each sale takes this much off propolis on hand. Suffixes like 2 oz are accepted."
               : "Propolis per bottle, for reference. Suffixes like 2 oz are accepted."}
           </p>
