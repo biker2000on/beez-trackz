@@ -580,16 +580,13 @@ type RecordBatchInput struct {
 	ProductID         uuid.UUID
 	HarvestLotID      *uuid.UUID
 	StartedAt         time.Time
-	FinishedAt        *time.Time
 	HoneyLbs          *float64
-	WaterLiters       *float64
-	Yeast, Vessel     *string
 	PropolisHarvestID *uuid.UUID
 	PropolisAmount    *float64
 	PropolisUnit      *string
 	QuantityOut       int
-	Notes             *string
 	ExpenseIDs        []uuid.UUID
+	BatchDetails
 }
 type RecordBatchResult struct {
 	ID uuid.UUID `json:"id"`
@@ -600,6 +597,9 @@ func RecordBatch(ctx context.Context, uow *app.UnitOfWork, in RecordBatchInput) 
 	out := RecordBatchResult{ID: in.BatchID}
 	if in.BatchID == uuid.Nil || in.ProductID == uuid.Nil || in.StartedAt.IsZero() || in.QuantityOut <= 0 {
 		return out, app.Invalid(op, "batch, product, start date, and positive quantity are required")
+	}
+	if err := in.validate(op, in.Kind, in.StartedAt); err != nil {
+		return out, err
 	}
 	var kind string
 	if err := uow.QueryRow(ctx, `SELECT kind FROM product_catalog WHERE id=$1 FOR UPDATE`, in.ProductID).Scan(&kind); errors.Is(err, pgx.ErrNoRows) {
@@ -634,10 +634,10 @@ func RecordBatch(ctx context.Context, uow *app.UnitOfWork, in RecordBatchInput) 
 			return out, app.Conflict(op, "%s", refusal)
 		}
 	}
-	if _, err := uow.Exec(ctx, `INSERT INTO product_batches(id,kind,product_id,harvest_lot_id,started_at,finished_at,honey_lbs,water_liters,yeast,vessel,propolis_harvest_id,propolis_amount,propolis_unit,quantity_out,notes,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`, in.BatchID, in.Kind, in.ProductID, in.HarvestLotID, in.StartedAt, in.FinishedAt, in.HoneyLbs, in.WaterLiters, trim(in.Yeast), trim(in.Vessel), in.PropolisHarvestID, in.PropolisAmount, in.PropolisUnit, in.QuantityOut, trim(in.Notes), actorValue(uow)); err != nil {
+	if _, err := uow.Exec(ctx, `INSERT INTO product_batches(id,kind,product_id,harvest_lot_id,started_at,finished_at,honey_lbs,water_liters,yeast,vessel,propolis_harvest_id,propolis_amount,propolis_unit,quantity_out,notes,created_by,seed_lbs,seed_source,hold_temp_c,hold_days) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`, in.BatchID, in.Kind, in.ProductID, in.HarvestLotID, in.StartedAt, in.FinishedAt, in.HoneyLbs, in.WaterLiters, trim(in.Yeast), trim(in.Vessel), in.PropolisHarvestID, in.PropolisAmount, in.PropolisUnit, in.QuantityOut, trim(in.Notes), actorValue(uow), in.SeedLbs, trim(in.SeedSource), in.HoldTempC, in.HoldDays); err != nil {
 		return out, classifyCommandDB(op, err)
 	}
-	for _, id := range in.ExpenseIDs {
+	for _, id := range uniqueUUIDs(in.ExpenseIDs) {
 		if _, err := uow.Exec(ctx, `INSERT INTO product_batch_expenses(batch_id,expense_id) VALUES($1,$2)`, in.BatchID, id); err != nil {
 			return out, classifyCommandDB(op, err)
 		}

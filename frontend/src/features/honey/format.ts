@@ -1,6 +1,7 @@
 /** Formatting helpers shared across the honey feature. */
 
 import {
+  GRAMS_PER_POUND,
   formatHoneyMass,
   parseHoneyMassInput,
   type UnitsSystem,
@@ -46,9 +47,11 @@ export function honeyInputDisplay(
   pounds: number | null | undefined,
   units: UnitsSystem,
 ): string {
-  const formatted = formatHoneyMass(pounds, units);
-  if (!formatted) return "";
-  return formatted.text.replace(/\s+\S+$/, "");
+  if (pounds == null || !Number.isFinite(pounds)) return "";
+  // Always the unit the input is labelled with: formatHoneyMass drops to oz or
+  // g for small weights, and a bare "8" in a pounds input means 8 lb.
+  const value = units === "metric" ? (pounds * GRAMS_PER_POUND) / 1000 : pounds;
+  return String(Number(value.toFixed(2)));
 }
 
 export function formatMoney(value: number): string {

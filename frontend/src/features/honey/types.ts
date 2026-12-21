@@ -150,6 +150,11 @@ export interface ProductBatch {
   waterLiters: number | null;
   yeast: string | null;
   vessel: string | null;
+  /** Bought-in creamed honey stirred in; not drawn from any harvest lot. */
+  seedLbs: number | null;
+  seedSource: string | null;
+  holdTempC: number | null;
+  holdDays: number | null;
   propolisHarvestId: string | null;
   propolisAmount: number | null;
   propolisUnit: "grams" | "ounces" | null;

@@ -27,8 +27,11 @@ function isCurrentEntry(id: number): boolean {
 }
 
 function handlePopState() {
-  const top = openDialogs.pop();
-  if (!top) return;
+  const top = openDialogs.at(-1);
+  // Landing on the top dialog's own entry means the one popped belonged to a
+  // dialog stacked on it that has already closed itself; this one stays open.
+  if (!top || isCurrentEntry(top.id)) return;
+  openDialogs.pop();
   top.pushed.current = false;
   top.close();
 }
